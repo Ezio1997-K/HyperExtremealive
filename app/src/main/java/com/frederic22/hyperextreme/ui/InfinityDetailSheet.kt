@@ -6,6 +6,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,11 +17,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -40,26 +48,30 @@ import top.yukonga.miuix.kmp.squircle.squircleClip
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.io.File
 
-private const val INFINITY_PREVIEW_SCALE = 0.72f
+private const val INFINITY_PREVIEW_SCALE = 0.62f
 private val INFINITY_CARD_RADIUS = 16.dp
+private val INFINITY_CHIP_RADIUS = 12.dp
 
 /**
  * Infinity 壁纸三级详情浮页（完全复用上游 [AliveGroupSheet] 同款 [GlassBottomSheet] + Miuix 组件骨架）。
  *
  * 收口展示：
- * 1. 当前壁纸竖版预览与渲染范式简介；
- * 2. 「深色压暗 / 桌面滑动跟随 / 陀螺仪视差」三项开关（玻璃卡片容器，切换即生效）；
- * 3. 底部「应用 / 取消应用」主操作按钮。
+ * 1. 当前选中样式竖版预览与渲染简介（切换配色或几何两档时实时刷新）；
+ * 2. 系列内配色选择器（横向色块胶囊）与几何多面体专属「星空 / 渐变」两档切换；
+ * 3. 「深色压暗 / 桌面滑动跟随 / 陀螺仪视差」三项开关（玻璃卡片容器，切换即生效）；
+ * 4. 底部「应用 / 取消应用」主操作按钮。
  */
 @Composable
 internal fun InfinityDetailSheet(
     show: Boolean,
+    family: InfinityStyleSpec.Family?,
     entry: InfinityStyleSpec.Entry?,
     coverFile: File?,
     isActive: Boolean,
     darkMode: Boolean,
     gestureEnabled: Boolean,
     gyroEnabled: Boolean,
+    onSelectVariant: (Int) -> Unit,
     onDarkChange: (Boolean) -> Unit,
     onGestureChange: (Boolean) -> Unit,
     onGyroChange: (Boolean) -> Unit,
@@ -74,7 +86,7 @@ internal fun InfinityDetailSheet(
         onDismissRequest = onDismiss,
         show = show,
         backdrop = LocalPageBackdrop.current,
-        title = entry?.title ?: "Infinity壁纸",
+        title = entry?.title ?: family?.title ?: "Infinity壁纸",
         insideMargin = DpSize(24.dp, 0.dp),
         startAction = {
             IconButton(onClick = { haptic(); onDismiss() }) {
@@ -90,10 +102,12 @@ internal fun InfinityDetailSheet(
         )
         val slotRadius: Dp = with(density) { slotRadiusPx.toDp() }
         val cover = rememberCover(coverFile, null)
+        val glassSurface = rememberGlassCardSurface()
 
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(innerPadding)
                 .padding(bottom = NavBarBottomGap),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -105,7 +119,7 @@ internal fun InfinityDetailSheet(
                 modifier = Modifier
                     .size(slotW, slotH)
                     .squircleClip(slotRadius)
-                    .background(rememberGlassCardSurface())
+                    .background(glassSurface)
                     .squircleStroke({ CARD_STROKE_WIDTH }, { CARD_STROKE }, slotRadius),
                 contentAlignment = Alignment.Center,
             ) {
@@ -123,13 +137,111 @@ internal fun InfinityDetailSheet(
                 )
             }
 
+            // ── 系列内配色选择器 ──
+            if (family != null && entry != null) {
+                val colorOptions = InfinityStyleSpec.colorOptionsOf(family, entry.polygonStarMode)
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    for (option in colorOptions) {
+                        val selected = option.colorKey == entry.colorKey
+                        val pillBg by animateColorAsState(
+                            targetValue = if (selected) {
+                                MiuixTheme.colorScheme.primary
+                            } else {
+                                glassSurface
+                            },
+                            animationSpec = tween(BUTTON_FADE_MS),
+                        )
+                        val pillFg by animateColorAsState(
+                            targetValue = if (selected) {
+                                MiuixTheme.colorScheme.onPrimary
+                            } else {
+                                MiuixTheme.colorScheme.onSurface
+                            },
+                            animationSpec = tween(BUTTON_FADE_MS),
+                        )
+                        Row(
+                            modifier = Modifier
+                                .squircleClip(INFINITY_CHIP_RADIUS)
+                                .background(pillBg)
+                                .clickable {
+                                    if (!selected) {
+                                        haptic()
+                                        onSelectVariant(option.variant)
+                                    }
+                                }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(12.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(option.swatchColor)),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = option.colorLabel,
+                                style = MiuixTheme.textStyles.body2,
+                                color = pillFg,
+                            )
+                        }
+                    }
+                }
+
+                // ── 几何多面体专属：星空 / 渐变两档切换 ──
+                if (family == InfinityStyleSpec.Family.POLYGON) {
+                    val starSelected = entry.polygonStarMode == true
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .squircleClip(INFINITY_CHIP_RADIUS)
+                            .background(glassSurface)
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        PolygonModeTab(
+                            label = "星空（桌面多面体）",
+                            selected = starSelected,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                if (!starSelected) {
+                                    haptic()
+                                    InfinityStyleSpec.polygonEntry(entry.colorKey, starMode = true)
+                                        ?.let { onSelectVariant(it.variant) }
+                                }
+                            },
+                        )
+                        PolygonModeTab(
+                            label = "渐变（锁屏多面体）",
+                            selected = !starSelected,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                if (starSelected) {
+                                    haptic()
+                                    InfinityStyleSpec.polygonEntry(entry.colorKey, starMode = false)
+                                        ?.let { onSelectVariant(it.variant) }
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+
             // ── 参数开关卡（同 AliveGroupSheet 玻璃卡片容器）──
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 16.dp)
+                    .padding(top = 14.dp)
                     .squircleClip(INFINITY_CARD_RADIUS)
-                    .background(rememberGlassCardSurface()),
+                    .background(glassSurface),
             ) {
                 InfinitySheetSwitchRow(
                     title = "深色压暗",
@@ -166,7 +278,7 @@ internal fun InfinityDetailSheet(
             val label = if (isActive) "取消应用" else "应用"
             val bg by animateColorAsState(
                 targetValue = if (isActive) {
-                    rememberGlassCardSurface()
+                    glassSurface
                 } else {
                     MiuixTheme.colorScheme.primary
                 },
@@ -200,6 +312,42 @@ internal fun InfinityDetailSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun PolygonModeTab(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val bg by animateColorAsState(
+        targetValue = if (selected) MiuixTheme.colorScheme.primary else Color.Transparent,
+        animationSpec = tween(BUTTON_FADE_MS),
+    )
+    val fg by animateColorAsState(
+        targetValue = if (selected) {
+            MiuixTheme.colorScheme.onPrimary
+        } else {
+            MiuixTheme.colorScheme.onSurfaceVariantSummary
+        },
+        animationSpec = tween(BUTTON_FADE_MS),
+    )
+    Box(
+        modifier = modifier
+            .squircleClip(10.dp)
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp, horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MiuixTheme.textStyles.body2,
+            color = fg,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 

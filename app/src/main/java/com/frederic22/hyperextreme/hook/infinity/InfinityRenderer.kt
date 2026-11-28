@@ -54,6 +54,9 @@ internal object InfinityRenderer {
     private const val MAX_GYRO_UNREG_RETRIES = 5
     private const val GYRO_UNREG_RETRY_MS = 200L
     private const val UNLOCK_LATCH_MS = 800L
+    private const val MUSIC_FADE_MS = 150L
+    private const val AOD_BOOST_DELAY_MS = 550L
+    private const val AOD_RAMP_MS = 650L
 
     private class Mount(
         val locked: Boolean,
@@ -69,6 +72,7 @@ internal object InfinityRenderer {
     @Volatile private var runningVariant = 0
     @Volatile private var musicYielded = false
     @Volatile private var aodActive = false
+    @Volatile private var aodBrightnessConfig = 0f
 
     private var appCtx: Context? = null
     private var screenW = 0
@@ -87,13 +91,20 @@ internal object InfinityRenderer {
 
     private var scene: InfinityGlScene? = null
     private var motion: InfinityMotion? = null
+    private val aodExposure = InfinityAodExposure()
 
     /** 当前场景态：0 = AOD，1 = 锁屏，2 = 桌面。 */
     private var sceneMode = 1
     private var unlockLatchUntil = 0L
+    private var enteredAodAtMs = 0L
     private var darkMode = false
     private var gestureEnabled = true
     private var gyroEnabled = true
+
+    /** 锁屏 / 桌面两份 Surface 的实际 alpha（与 AliveRenderer 同构，供 MC 150ms 平滑淡出/淡入与门控使用）。 */
+    private var currentLockAlpha = 1f
+    private var currentDeskAlpha = 1f
+    private var musicFadeTick: Runnable? = null
 
     private var dirty = true
     private var framePosted = false
@@ -113,12 +124,16 @@ internal object InfinityRenderer {
 
     fun isRunning(): Boolean = runningVariant > 0
 
+    /** 仅当 Infinity 正在运行且开启了自定义息屏亮度（> 0）时返回 true，供 SystemUI 侧 AOD 遮罩钩子严格门控。 */
+    fun hasCustomAodBrightness(): Boolean = runningVariant > 0 && aodBrightnessConfig > 0.01f
+
     fun start(
         ctx: Context,
         variant: Int,
         dark: Boolean,
         gesture: Boolean,
         gyro: Boolean,
+        aodBrightness: Float = 0f,
     ) {
         if (!InfinityStyleSpec.supports(variant)) {
             HookRuntime.log("$TAG 不支持的样式编号：$variant")
@@ -127,14 +142,14 @@ internal object InfinityRenderer {
         val h = ensureHandler()
         h.post {
             if (runningVariant == variant && scene != null) {
-                applyOptionsInternal(dark, gesture, gyro)
+                applyOptionsInternal(dark, gesture, gyro, aodBrightness)
                 return@post
             }
             if (runningVariant > 0 || scene != null || display != null || mounts.isNotEmpty()) {
                 stopInternal("切换样式 $runningVariant → $variant")
             }
             runCatching {
-                startInternal(ctx, variant, dark, gesture, gyro)
+                startInternal(ctx, variant, dark, gesture, gyro, aodBrightness)
             }.onFailure {
                 HookRuntime.log("$TAG 启动失败（variant=$variant）：${it.javaClass.simpleName}: ${it.message}")
                 stopInternal("启动失败")
@@ -142,10 +157,10 @@ internal object InfinityRenderer {
         }
     }
 
-    fun applyOptions(dark: Boolean, gesture: Boolean, gyro: Boolean) {
+    fun applyOptions(dark: Boolean, gesture: Boolean, gyro: Boolean, aodBrightness: Float = 0f) {
         handler?.post {
             if (runningVariant <= 0) return@post
-            applyOptionsInternal(dark, gesture, gyro)
+            applyOptionsInternal(dark, gesture, gyro, aodBrightness)
         }
     }
 
@@ -167,6 +182,7 @@ internal object InfinityRenderer {
         dark: Boolean,
         gesture: Boolean,
         gyro: Boolean,
+        aodBrightness: Float,
     ) {
         val t0 = SystemClock.elapsedRealtime()
         appCtx = ctx.applicationContext ?: ctx
@@ -179,9 +195,14 @@ internal object InfinityRenderer {
         darkMode = dark
         gestureEnabled = gesture
         gyroEnabled = gyro
+        aodBrightnessConfig = if (aodBrightness > 0.01f) aodBrightness else 0f
         aodActive = false
         musicYielded = false
+        cancelMusicFade()
+        currentLockAlpha = 1f
+        currentDeskAlpha = 1f
         unlockLatchUntil = 0L
+        enteredAodAtMs = 0L
         swapCount = 0
         swapErr = 0
 
@@ -243,11 +264,14 @@ internal object InfinityRenderer {
 
     private fun onAttachedReady(startedAt: Long?) {
         if (runningVariant <= 0) return
-        applyInitialAlpha()
         if (Coexist.musicCoverOn) {
             musicYielded = true
+            currentLockAlpha = 0f
+            currentDeskAlpha = 1f
             applyAlphaBoth(0f, 1f)
             HookRuntime.log("$TAG 挂载完成时 MC 封面已在锁屏上 ⇒ 锁屏份让路（0 / 1）")
+        } else {
+            applyInitialAlpha()
         }
         updateGyro()
         updateInputPoll()
@@ -255,13 +279,14 @@ internal object InfinityRenderer {
         runCatching { SpatialForegroundHider.refresh() }
         dirty = false
         drawMounts(both = true)
-        if (motion?.active() == true) scheduleFrame()
+        if (motion?.active() == true || computeAodExposure().second) scheduleFrame()
 
         if (startedAt != null) {
             HookRuntime.log(
                 "$TAG 渲染器已启动：variant=$runningVariant scene=$sceneMode dark=$darkMode " +
-                    "gesture=$gestureEnabled gyro=$gyroEnabled ${screenW}×${screenH} " +
-                    "mounts=${mounts.size} shared=$sharedLeash (${SystemClock.elapsedRealtime() - startedAt}ms)",
+                    "gesture=$gestureEnabled gyro=$gyroEnabled aodBright=${"%.2f".format(aodBrightnessConfig)} " +
+                    "${screenW}×${screenH} mounts=${mounts.size} shared=$sharedLeash " +
+                    "(${SystemClock.elapsedRealtime() - startedAt}ms)",
             )
         }
     }
@@ -302,11 +327,19 @@ internal object InfinityRenderer {
         context = ctx
     }
 
-    private fun applyOptionsInternal(dark: Boolean, gesture: Boolean, gyro: Boolean) {
-        val changed = dark != darkMode || gesture != gestureEnabled || gyro != gyroEnabled
+    private fun applyOptionsInternal(dark: Boolean, gesture: Boolean, gyro: Boolean, aodBrightness: Float) {
+        val nextBright = if (aodBrightness > 0.01f) aodBrightness else 0f
+        val changed = dark != darkMode ||
+            gesture != gestureEnabled ||
+            gyro != gyroEnabled ||
+            kotlin.math.abs(nextBright - aodBrightnessConfig) > 0.005f
         darkMode = dark
         gestureEnabled = gesture
         gyroEnabled = gyro
+        aodBrightnessConfig = nextBright
+        if (sceneMode == 0 && nextBright > 0.01f && enteredAodAtMs == 0L) {
+            enteredAodAtMs = SystemClock.elapsedRealtime() - AOD_BOOST_DELAY_MS - AOD_RAMP_MS
+        }
         motion?.configureInput(gestureEnabled, gyroEnabled)
         updateGyro()
         updateInputPoll()
@@ -314,7 +347,9 @@ internal object InfinityRenderer {
             dirty = true
             drawMounts(both = true)
             scheduleFrame()
-            HookRuntime.log("$TAG 实时更新参数：dark=$dark gesture=$gesture gyro=$gyro")
+            HookRuntime.log(
+                "$TAG 实时更新参数：dark=$dark gesture=$gesture gyro=$gyro aodBright=${"%.2f".format(nextBright)}",
+            )
         }
     }
 
@@ -404,20 +439,29 @@ internal object InfinityRenderer {
     fun fadeOutAndStop() {
         handler?.post {
             if (runningVariant <= 0) return@post
+            if (musicFadeTick != null || musicYielded) return@post
             musicYielded = true
-            applyAlphaBoth(0f, 1f)
+            HookRuntime.log(
+                "$TAG MC 全屏封面 → ${MUSIC_FADE_MS}ms 淡掉锁屏份（渲染器不停，桌面份保留 1.0）",
+            )
             updateGyro()
+            fadeBothTo(0f, 1f)
         }
     }
 
     fun resumeFromMusic() {
         handler?.post {
             if (runningVariant <= 0) return@post
+            cancelMusicFade()
+            if (!musicYielded && currentLockAlpha >= 0.999f) return@post
             musicYielded = false
-            applyAlphaBoth(1f, 1f)
+            HookRuntime.log("$TAG MC 封面已撤 → 锁屏份 ${MUSIC_FADE_MS}ms 淡回 1.0（scene=$sceneMode）")
             dirty = true
             drawMounts(both = true)
             updateGyro()
+            updateInputPoll()
+            runCatching { SpatialForegroundHider.refresh() }
+            fadeBothTo(1f, 1f)
             scheduleFrame()
         }
     }
@@ -425,32 +469,81 @@ internal object InfinityRenderer {
     private fun onMusicChanged() {
         if (runningVariant <= 0) return
         if (Coexist.musicCoverOn) {
-            if (!musicYielded) {
-                musicYielded = true
-                applyAlphaBoth(0f, 1f)
-                updateGyro()
-            }
-        } else if (musicYielded) {
+            if (musicFadeTick != null || musicYielded) return
+            musicYielded = true
+            HookRuntime.log(
+                "$TAG MC 全屏封面 → ${MUSIC_FADE_MS}ms 淡掉锁屏份（渲染器不停，桌面份保留 1.0）",
+            )
+            updateGyro()
+            fadeBothTo(0f, 1f)
+        } else {
+            cancelMusicFade()
+            if (!musicYielded && currentLockAlpha >= 0.999f) return
             musicYielded = false
-            applyAlphaBoth(1f, 1f)
+            HookRuntime.log("$TAG MC 封面已撤 → 锁屏份 ${MUSIC_FADE_MS}ms 淡回 1.0（scene=$sceneMode）")
             dirty = true
             drawMounts(both = true)
             updateGyro()
+            updateInputPoll()
+            runCatching { SpatialForegroundHider.refresh() }
+            fadeBothTo(1f, 1f)
             scheduleFrame()
         }
+    }
+
+    private fun cancelMusicFade() {
+        musicFadeTick?.let { handler?.removeCallbacks(it) }
+        musicFadeTick = null
+    }
+
+    /** 150ms 内把锁屏 / 桌面两份 alpha 线性渐变到目标值（起点取实际当前值，中途反向不跳变）。 */
+    private fun fadeBothTo(lockTo: Float, deskTo: Float, then: (() -> Unit)? = null) {
+        cancelMusicFade()
+        val lockFrom = currentLockAlpha
+        val deskFrom = currentDeskAlpha
+        if (kotlin.math.abs(lockFrom - lockTo) < 0.001f &&
+            kotlin.math.abs(deskFrom - deskTo) < 0.001f
+        ) {
+            then?.invoke()
+            return
+        }
+        val t0 = SystemClock.elapsedRealtime()
+        val r = object : Runnable {
+            override fun run() {
+                if (runningVariant <= 0) {
+                    musicFadeTick = null
+                    return
+                }
+                val p = ((SystemClock.elapsedRealtime() - t0).toFloat() / MUSIC_FADE_MS)
+                    .coerceIn(0f, 1f)
+                applyAlphaBoth(
+                    lockFrom + (lockTo - lockFrom) * p,
+                    deskFrom + (deskTo - deskFrom) * p,
+                )
+                if (p < 1f) {
+                    handler?.postDelayed(this, 16L)
+                } else {
+                    musicFadeTick = null
+                    then?.invoke()
+                }
+            }
+        }
+        musicFadeTick = r
+        handler?.post(r)
     }
 
     private fun enterAodInternal(reason: String) {
         aodActive = true
         sceneMode = 0
         unlockLatchUntil = 0L
+        enteredAodAtMs = SystemClock.elapsedRealtime()
         unregisterGyro()
         stopInputPoll()
         motion?.let { m ->
             m.change(0, animate = true)
             m.advance(System.nanoTime())
         }
-        if (!musicYielded) applyAlphaBoth(1f, 1f)
+        applyAlphaBoth(1f, 1f)
         dirty = true
         drawMounts(both = true)
         scheduleFrame()
@@ -463,6 +556,7 @@ internal object InfinityRenderer {
             return
         }
         aodActive = false
+        enteredAodAtMs = 0L
         val changed = next != sceneMode
         sceneMode = next
         if (next == 2) {
@@ -474,7 +568,7 @@ internal object InfinityRenderer {
             m.change(next, animate = animate)
             m.advance(System.nanoTime())
         }
-        if (!musicYielded) applyAlphaBoth(1f, 1f)
+        applyAlphaBoth(1f, 1f)
         updateGyro()
         updateInputPoll()
         if (changed) {
@@ -485,6 +579,29 @@ internal object InfinityRenderer {
         }
     }
 
+    /**
+     * 计算当前帧的 AOD 曝光倍率与是否处于渐进爬坡期：
+     * * 亮屏 / 锁屏 / 桌面态（`sceneMode != 0`）或未开启自定义亮度时，首帧立即返回 `(1.0f, false)`；
+     * * 进 AOD 提亮（`> 1.0`）：延迟 550ms 后 650ms 线性爬坡至目标值，避免息屏瞬间过曝闪烁；
+     * * 进 AOD 压暗（`< 1.0`）：立即 650ms 线性平滑收敛。
+     */
+    private fun computeAodExposure(): Pair<Float, Boolean> {
+        val target = aodBrightnessConfig
+        if (sceneMode != 0 || target <= 0.01f) return 1f to false
+        val elapsed = (SystemClock.elapsedRealtime() - enteredAodAtMs).coerceAtLeast(0L)
+        return if (target > 1.001f) {
+            if (elapsed < AOD_BOOST_DELAY_MS) {
+                1f to true
+            } else {
+                val t = ((elapsed - AOD_BOOST_DELAY_MS).toFloat() / AOD_RAMP_MS).coerceIn(0f, 1f)
+                (1f + (target - 1f) * t) to (t < 1f)
+            }
+        } else {
+            val t = (elapsed.toFloat() / AOD_RAMP_MS).coerceIn(0f, 1f)
+            (1f + (target - 1f) * t) to (t < 1f)
+        }
+    }
+
     // ───────────────────────────── 帧循环 ─────────────────────────────
 
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
@@ -492,15 +609,16 @@ internal object InfinityRenderer {
         try {
             if (runningVariant <= 0) return@FrameCallback
             val m = motion ?: return@FrameCallback
-            if (musicYielded && sceneMode == 1) return@FrameCallback
+            if (musicYielded && sceneMode != 2 && musicFadeTick == null) return@FrameCallback
 
             if (sceneMode == 2 && gestureEnabled && !aodActive) {
                 consumeInputProps(frameTimeNanos)
             }
             m.advance(frameTimeNanos)
 
+            val (exposure, expRamping) = computeAodExposure()
             val transitioning = m.isTransitioning()
-            val active = m.active()
+            val active = m.active() || expRamping
             if (dirty || active) {
                 // 关键修复：三态转场（含 LOCK → HOME / AOD → HOME）期间两份 Surface 必须同步出帧，
                 // 避免锁屏 leash 在退场窗口内冻结在旧帧导致无解锁动画或交接硬切；
@@ -510,7 +628,7 @@ internal object InfinityRenderer {
                     transitioning ||
                     dirty ||
                     !hasDedicatedDeskMount()
-                drawMounts(both = drawBoth)
+                drawMounts(both = drawBoth, aodExposureFactor = exposure)
                 dirty = false
             }
             if (active) {
@@ -530,17 +648,24 @@ internal object InfinityRenderer {
 
     private fun hasDedicatedDeskMount(): Boolean = !sharedLeash && mounts.any { !it.locked }
 
-    private fun drawMounts(both: Boolean) {
+    private fun drawMounts(
+        both: Boolean,
+        aodExposureFactor: Float = computeAodExposure().first,
+    ) {
         val d = display ?: return
         val c = context ?: return
         val sc = scene ?: return
         val m = motion ?: return
-        val targets = if (both || sharedLeash || mounts.size <= 1) {
+        val targets = if (musicYielded && sceneMode == 2 && hasDedicatedDeskMount()) {
+            mounts.filter { !it.locked }
+        } else if (both || sharedLeash || mounts.size <= 1) {
             mounts
         } else {
             val wantLocked = sceneMode != 2
             mounts.filter { it.locked == wantLocked }.ifEmpty { mounts }
         }
+        val applyExposure = aodExposureFactor > 0.01f &&
+            kotlin.math.abs(aodExposureFactor - 1f) >= 0.001f
         for (mount in targets) {
             val es = mount.eglSurface ?: continue
             if (!EGL14.eglMakeCurrent(d, es, es, c)) {
@@ -548,6 +673,9 @@ internal object InfinityRenderer {
                 continue
             }
             sc.render(m, darkMode)
+            if (applyExposure) {
+                aodExposure.apply(aodExposureFactor, screenW, screenH)
+            }
             if (EGL14.eglSwapBuffers(d, es)) {
                 swapCount++
             } else {
@@ -627,6 +755,13 @@ internal object InfinityRenderer {
         return consumed
     }
 
+    private fun hasPendingInputProps(): Boolean {
+        val offSeq = parseSeq(HookRuntime.systemProperty(InfinityFlag.PROP_OFFSET))
+        if (offSeq >= 0 && offSeq != lastOffsetSeq) return true
+        val touchSeq = parseSeq(HookRuntime.systemProperty(InfinityFlag.PROP_TOUCH))
+        return touchSeq >= 0 && touchSeq != lastTouchSeq
+    }
+
     private fun updateInputPoll() {
         val shouldPoll = runningVariant > 0 && gestureEnabled && sceneMode == 2 && !aodActive && screenOn()
         if (!shouldPoll) {
@@ -641,7 +776,8 @@ internal object InfinityRenderer {
                     inputPollTask = null
                     return
                 }
-                if (!framePosted && consumeInputProps(System.nanoTime())) {
+                // 仅检测是否有新属性并唤醒帧循环，时间推进统一由 Choreographer 的 frameTimeNanos 驱动
+                if (!framePosted && hasPendingInputProps()) {
                     scheduleFrame()
                 }
                 h.postDelayed(this, INPUT_POLL_MS)
@@ -678,7 +814,7 @@ internal object InfinityRenderer {
             !aodActive &&
             sceneMode != 0 &&
             screenOn() &&
-            !(musicYielded && sceneMode == 1)
+            !(musicYielded && sceneMode != 2)
         if (want) registerGyro() else unregisterGyro()
     }
 
@@ -951,10 +1087,27 @@ internal object InfinityRenderer {
     }
 
     private fun applyInitialAlpha() {
+        currentLockAlpha = 1f
+        currentDeskAlpha = 1f
         applyAlphaBoth(1f, 1f)
     }
 
+    /**
+     * MC 让路统一门控（与 AliveRenderer 同构）：
+     * 让路期间任何转场（进 AOD / 出 AOD / resetAlpha）都不得将锁屏份抬回高于当前让路 alpha；
+     * 只拦抬升不拦下降，保证 150ms 淡出过渡顺滑。
+     */
+    private fun effectiveAlpha(a: Float, lockGroup: Boolean): Float {
+        val clamped = a.coerceIn(0f, 1f)
+        if (!lockGroup || !musicYielded) return clamped
+        return kotlin.math.min(clamped, currentLockAlpha)
+    }
+
     private fun applyAlphaBoth(lockAlpha: Float, deskAlpha: Float) {
+        val la = effectiveAlpha(lockAlpha, lockGroup = true)
+        val da = effectiveAlpha(deskAlpha, lockGroup = false)
+        currentLockAlpha = la
+        currentDeskAlpha = da
         if (mounts.isEmpty()) return
         runCatching {
             val txClass = Class.forName("android.view.SurfaceControl\$Transaction", false, javaClass.classLoader)
@@ -963,8 +1116,8 @@ internal object InfinityRenderer {
                 "setAlpha", android.view.SurfaceControl::class.java, Float::class.javaPrimitiveType,
             )
             for (m in mounts) {
-                val a = if (m.locked) lockAlpha else deskAlpha
-                runCatching { setAlpha.invoke(tx, m.sc, a.coerceIn(0f, 1f)) }
+                val a = if (m.locked) la else da
+                runCatching { setAlpha.invoke(tx, m.sc, a) }
             }
             txClass.getMethod("apply").invoke(tx)
         }
@@ -988,10 +1141,15 @@ internal object InfinityRenderer {
         runningVariant = 0
         aodActive = false
         musicYielded = false
+        aodBrightnessConfig = 0f
+        enteredAodAtMs = 0L
+        currentLockAlpha = 1f
+        currentDeskAlpha = 1f
         unlockLatchUntil = 0L
         attachedLeashSig = null
         framePosted = false
         choreographer?.removeFrameCallback(frameCallback)
+        cancelMusicFade()
         cancelMountRetry()
         stopInputPoll()
         unregisterGyro()
@@ -1003,16 +1161,15 @@ internal object InfinityRenderer {
         val s = scene
         scene = null
         motion = null
-        if (s != null) {
-            runCatching {
-                val es = mounts.firstOrNull()?.eglSurface
-                if (d != null && c != null && es != null) {
-                    EGL14.eglMakeCurrent(d, es, es, c)
-                }
-                s.close()
-            }.onFailure {
-                HookRuntime.log("$TAG 释放 GL 场景异常：${it.message}")
+        runCatching {
+            val es = mounts.firstOrNull()?.eglSurface
+            if (d != null && c != null && es != null) {
+                EGL14.eglMakeCurrent(d, es, es, c)
             }
+            aodExposure.close()
+            s?.close()
+        }.onFailure {
+            HookRuntime.log("$TAG 释放 GL 场景异常：${it.message}")
         }
 
         runCatching {

@@ -153,6 +153,7 @@ class App : Application() {
                 dark = prefs.infinityDark,
                 gesture = prefs.infinityGesture,
                 gyro = prefs.infinityGyro,
+                aodBrightness = prefs.effectiveInfinityAodBrightness,
             )
             // AOD 在「运行中被关掉」：App 进程活着时这里能立刻响应；
             // 进程不在时由 SystemUI 侧的 ALIVE / INFINITY 轮询兜底（先停渲染，下次进 App 由上面的自检收敛）。

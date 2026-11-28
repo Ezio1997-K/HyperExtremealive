@@ -407,13 +407,60 @@ class MaskPrefs(context: Context) {
 
     // ───────────────────────────── Infinity 壁纸 ─────────────────────────────
 
-    /** 当前生效的 Infinity 样式编号（801 / 807 / 814；0 = 未应用）。 */
+    /** 当前生效的 Infinity 样式编号（801–820；0 = 未应用）。 */
     val infinityActiveVariant: Int
         get() = prefs.getInt(KEY_INFINITY_ACTIVE, 0)
 
     fun setInfinityActiveVariant(variant: Int) {
         prefs.edit().putInt(KEY_INFINITY_ACTIVE, variant).commit()
     }
+
+    /** 各 Infinity 系列上次选中的样式编号（用于二级页 3 张系列卡记忆展示）。 */
+    internal fun infinitySelectedVariant(family: InfinityStyleSpec.Family): Int {
+        val key = when (family) {
+            InfinityStyleSpec.Family.S8 -> KEY_INFINITY_SELECTED_S8
+            InfinityStyleSpec.Family.N8 -> KEY_INFINITY_SELECTED_N8
+            InfinityStyleSpec.Family.POLYGON -> KEY_INFINITY_SELECTED_POLYGON
+        }
+        val saved = prefs.getInt(key, family.defaultVariant)
+        return if (InfinityStyleSpec.familyOf(saved) == family) saved else family.defaultVariant
+    }
+
+    internal fun setInfinitySelectedVariant(family: InfinityStyleSpec.Family, variant: Int) {
+        if (InfinityStyleSpec.familyOf(variant) != family) return
+        val key = when (family) {
+            InfinityStyleSpec.Family.S8 -> KEY_INFINITY_SELECTED_S8
+            InfinityStyleSpec.Family.N8 -> KEY_INFINITY_SELECTED_N8
+            InfinityStyleSpec.Family.POLYGON -> KEY_INFINITY_SELECTED_POLYGON
+        }
+        prefs.edit().putInt(key, variant).commit()
+    }
+
+    /** Infinity 自定义息屏亮度开关（默认关；关时零开销直通系统原生表现）。 */
+    val infinityAodBrightnessOn: Boolean
+        get() = prefs.getBoolean(KEY_INFINITY_AOD_BRIGHTNESS_ON, false)
+
+    fun setInfinityAodBrightnessOn(value: Boolean) {
+        prefs.edit().putBoolean(KEY_INFINITY_AOD_BRIGHTNESS_ON, value).commit()
+    }
+
+    /** Infinity 息屏画面曝光倍率（0.25× ~ 5.00×，默认 1.50×）。 */
+    val infinityAodBrightness: Float
+        get() = prefs.getFloat(KEY_INFINITY_AOD_BRIGHTNESS, INFINITY_AOD_BRIGHTNESS_DEFAULT)
+            .coerceIn(INFINITY_AOD_BRIGHTNESS_MIN, INFINITY_AOD_BRIGHTNESS_MAX)
+
+    fun setInfinityAodBrightness(value: Float) {
+        prefs.edit()
+            .putFloat(
+                KEY_INFINITY_AOD_BRIGHTNESS,
+                value.coerceIn(INFINITY_AOD_BRIGHTNESS_MIN, INFINITY_AOD_BRIGHTNESS_MAX),
+            )
+            .commit()
+    }
+
+    /** 实际下发给渲染器的息屏曝光倍率（关闭时恒为 0f）。 */
+    val effectiveInfinityAodBrightness: Float
+        get() = if (infinityAodBrightnessOn) infinityAodBrightness else 0f
 
     /** Infinity 深色压暗模式（默认关）。 */
     val infinityDark: Boolean
@@ -1120,8 +1167,16 @@ class MaskPrefs(context: Context) {
         const val KEY_ALIVE_GROUP_ORDER = "alive_group_order"
         const val KEY_ALIVE_FP = "alive_wallpaper_fp"
 
-        /** Infinity 壁纸：当前样式编号 / 选项 / 基准 / 桌面滚动开关备份。 */
+        /** Infinity 壁纸：当前样式编号 / 系列记忆 / 息屏亮度 / 选项 / 基准 / 桌面滚动开关备份。 */
         const val KEY_INFINITY_ACTIVE = "infinity_active_variant"
+        const val KEY_INFINITY_SELECTED_S8 = "infinity_selected_s8"
+        const val KEY_INFINITY_SELECTED_N8 = "infinity_selected_n8"
+        const val KEY_INFINITY_SELECTED_POLYGON = "infinity_selected_polygon"
+        const val KEY_INFINITY_AOD_BRIGHTNESS_ON = "infinity_aod_brightness_on"
+        const val KEY_INFINITY_AOD_BRIGHTNESS = "infinity_aod_brightness"
+        const val INFINITY_AOD_BRIGHTNESS_MIN = 0.25f
+        const val INFINITY_AOD_BRIGHTNESS_MAX = 5.0f
+        const val INFINITY_AOD_BRIGHTNESS_DEFAULT = 1.5f
         const val KEY_INFINITY_DARK = "infinity_dark"
         const val KEY_INFINITY_GESTURE = "infinity_gesture"
         const val KEY_INFINITY_GYRO = "infinity_gyro"

@@ -214,11 +214,12 @@ private class InfinityS8Scene(
 
     private fun buildParticles(): FloatArray {
         val random = Random(0x5838494e46494eL)
-        val counts = intArrayOf(4000, 4000, 3000, 3000, 4)
+        // 收敛至 6,000 颗星点，消除过密沙尘重叠并按微星 / 中星 / 4% 主亮星三档分层
+        val counts = intArrayOf(1700, 1700, 1300, 1296, 4)
         val radius = floatArrayOf(1.3f, 1.3f, 1.2f, 1.4f, 0.8f)
-        val size = floatArrayOf(0.9f, 0.6f, 0.5f, 0.6f, 0.6f)
-        val spread = floatArrayOf(0.2f, 0.4f, 0.4f, 0.6f, 3f)
-        val data = FloatArray(14004 * 9)
+        val groupGain = floatArrayOf(1.05f, 0.92f, 0.86f, 0.94f, 1.0f)
+        val spread = floatArrayOf(0.22f, 0.42f, 0.44f, 0.62f, 3f)
+        val data = FloatArray(6000 * 9)
         var at = 0
         for (group in counts.indices) {
             for (i in 0 until counts[group]) {
@@ -227,9 +228,47 @@ private class InfinityS8Scene(
                 data[at++] = (cos(angle) * radius[group]).toFloat() + jitter(random, if (group == 4) noise * 2f else noise)
                 data[at++] = jitter(random, if (group == 4) noise * 2f else noise)
                 data[at++] = (sin(angle) * radius[group]).toFloat() + jitter(random, noise) * if (group == 4) 0.6f else 1f
-                data[at++] = 1f; data[at++] = 1f; data[at++] = 1f
-                data[at++] = 0.01f + random.nextFloat() * 0.8f
-                data[at++] = size[group]
+
+                val tier = random.nextFloat()
+                val tintPick = random.nextFloat()
+                val sizeVal: Float
+                val alphaVal: Float
+                val rCol: Float
+                val gCol: Float
+                val bCol: Float
+                when {
+                    tier < 0.78f -> {
+                        // ~78% 远景微星：柔光低亮，铺垫深邃星海
+                        sizeVal = (0.55f + random.nextFloat() * 0.30f) * groupGain[group]
+                        alphaVal = 0.14f + random.nextFloat() * 0.34f
+                        rCol = 0.96f; gCol = 0.98f; bCol = 1.0f
+                    }
+                    tier < 0.96f -> {
+                        // ~18% 中等恒星：亮核 + 柔晕 + 极淡冷暖色温
+                        sizeVal = (0.95f + random.nextFloat() * 0.50f) * groupGain[group]
+                        alphaVal = 0.44f + random.nextFloat() * 0.34f
+                        when {
+                            tintPick < 0.35f -> { rCol = 0.90f; gCol = 0.95f; bCol = 1.0f }
+                            tintPick < 0.70f -> { rCol = 0.99f; gCol = 0.99f; bCol = 1.0f }
+                            else -> { rCol = 1.0f; gCol = 0.96f; bCol = 0.89f }
+                        }
+                    }
+                    else -> {
+                        // ~4% 主亮星：高星等 + 轻微冷暖色温 + 克制十字星芒
+                        sizeVal = (1.65f + random.nextFloat() * 0.70f) * groupGain[group]
+                        alphaVal = 0.76f + random.nextFloat() * 0.24f
+                        when {
+                            tintPick < 0.40f -> { rCol = 0.84f; gCol = 0.92f; bCol = 1.0f }
+                            tintPick < 0.72f -> { rCol = 0.96f; gCol = 0.98f; bCol = 1.0f }
+                            else -> { rCol = 1.0f; gCol = 0.93f; bCol = 0.82f }
+                        }
+                    }
+                }
+                data[at++] = rCol
+                data[at++] = gCol
+                data[at++] = bCol
+                data[at++] = alphaVal
+                data[at++] = sizeVal
                 data[at++] = if (if (group == 4) i % 3 == 0 else (i % 10 == 0 || i % 10 == 3 || i % 10 == 6)) 1f else 3f
             }
         }
@@ -341,7 +380,7 @@ private class InfinityS8Scene(
     }
 
     private fun drawStars(motion: InfinityMotion, aspect: Float) {
-        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE)
         val stretch = ((aspect / 0.48648f) - 1f) * 0.6f + 1f
         val side = if (theme.index == 3 || theme.index == 5) -1f else 1f
         Matrix.setIdentityM(model, 0)
@@ -354,9 +393,10 @@ private class InfinityS8Scene(
         InfinityParallax.foreground(mvp, motion)
         particle.use()
         particle.matrix("u_Matrix", mvp)
-        particle.f("u_ParticleAlpha", motion.starAlpha())
+        particle.f("u_ParticleAlpha", motion.starAlpha() * 0.85f)
         particle.f("u_PlusAlpha", motion.values[InfinityMotion.PLUS])
-        particle.f("u_ParticleDistance", 0.5f * width / 1440f)
+        particle.f("u_Time", motion.rotation() * 0.08f)
+        particle.f("u_ParticleDistance", width / 1080f)
         stars.draw(GLES30.GL_POINTS)
     }
 
@@ -530,6 +570,7 @@ private class InfinityExpansionScene(
 
     private fun buildN8Particles(): FloatArray {
         val r = Random(0x4e38494e46494eL)
+        val resScale = width / 1080f
         val result = FloatArray(3000 * 7)
         for (i in 0 until 3000) {
             val at = i * 7
@@ -537,8 +578,25 @@ private class InfinityExpansionScene(
             val bottom = when { i > 2100 -> 0.8f; i > 1500 -> 0.5f; i > 900 -> 0.3f; else -> 0f }
             result[at + 1] = 1.28f * (bottom + r.nextFloat() * (1f - bottom))
             result[at + 2] = 1000f + r.nextFloat() * 6f
-            result[at + 3] = (if (i > 1000) (r.nextFloat() + 0.1f) * 3f else if (i % 200 == 0) 7f else (r.nextFloat() + 0.1f) * 5f) * width / 1440f
-            result[at + 4] = 0.8f + r.nextFloat() * 0.2f
+            val tier = r.nextFloat()
+            val ptSize: Float
+            val ptAlpha: Float
+            when {
+                tier < 0.78f -> {
+                    ptSize = (2.6f + r.nextFloat() * 2.0f) * resScale
+                    ptAlpha = 0.24f + r.nextFloat() * 0.34f
+                }
+                tier < 0.96f -> {
+                    ptSize = (5.0f + r.nextFloat() * 3.0f) * resScale
+                    ptAlpha = 0.52f + r.nextFloat() * 0.30f
+                }
+                else -> {
+                    ptSize = (9.2f + r.nextFloat() * 4.2f) * resScale
+                    ptAlpha = 0.80f + r.nextFloat() * 0.20f
+                }
+            }
+            result[at + 3] = ptSize
+            result[at + 4] = ptAlpha
             result[at + 5] = if (i % 2 == 0) 1f else 0f
             result[at + 6] = 1f
         }
@@ -630,7 +688,7 @@ private class InfinityExpansionScene(
                 components[i][j].draw(GLES30.GL_TRIANGLE_FAN)
             }
         }
-        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE)
         Matrix.setIdentityM(model, 0)
         Matrix.translateM(model, 0, -1.2f, 0.15f, -9f)
         Matrix.scaleM(model, 0, 1f, 1f, 1.5f)
@@ -640,7 +698,7 @@ private class InfinityExpansionScene(
         val pt = particle!!
         pt.use()
         pt.matrix("u_Matrix", mvp)
-        pt.f("u_Alpha", motion.starAlpha() * dim)
+        pt.f("u_Alpha", motion.starAlpha() * dim * 0.85f)
         pt.f("u_PlusAlpha", 1f - motion.values[InfinityMotion.PLUS])
         GLES30.glUniform3f(pt.at("u_Move"), motion.rotation() * 0.03f, 0f, -motion.rotation() * 0.024f)
         GLES30.glUniform4f(pt.at("u_Max"), 2.4f, 1.28f, 6f, 1f)
@@ -679,8 +737,11 @@ private class InfinityExpansionScene(
         Matrix.multiplyMM(mvp, 0, projection, 0, model, 0)
         InfinityParallax.foreground(mvp, state)
         val starGain = state.aodStarGain()
+        // 星点与顶点节点采用加色发光混合，线条与面片恢复标准 alpha 混合
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE)
         drawPolygon(dot!!, stars, GLES30.GL_POINTS, g[InfinityGeometryMotion.STARS] * starGain, g[InfinityGeometryMotion.BRIGHT], state.groups, dim)
         drawPolygon(dot!!, points!!, GLES30.GL_POINTS, max(g[InfinityGeometryMotion.DOTS], state.pulseDots()) * starGain, g[InfinityGeometryMotion.BRIGHT], state.groups, dim)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
         drawPolygon(line!!, lines!!, GLES30.GL_LINES, max(g[InfinityGeometryMotion.LINES], state.pulseLines()), 0.1f, state.groups, dim)
         drawPolygon(face!!, faces!!, GLES30.GL_TRIANGLES, g[InfinityGeometryMotion.FACES], 0f, state.groups, dim)
     }

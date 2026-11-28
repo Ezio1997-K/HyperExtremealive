@@ -12,6 +12,8 @@ varying float v_PointAlpha;
 varying float v_PlusAlpha;
 varying float v_FadeInColor;
 varying float v_FadeOutColor;
+varying float v_Sparkle;
+varying vec3 v_Tint;
 
 void main()
 {
@@ -23,7 +25,7 @@ void main()
     float z = mod(a_Position.z + u_Move.z, maxZ);
     float y = a_Position.y;
 
-    if (a_LayerIndex == 0.0){
+    if (a_LayerIndex == 0.0) {
         x = mod(a_Position.x + u_Move.x * 0.4, maxX);
         z = mod(a_Position.z + u_Move.z * 0.4, maxZ);
     }
@@ -31,7 +33,7 @@ void main()
     float fronLine = 0.9;
     float particleAlpha = abs(z / (maxZ * fronLine));
 
-    if (z > maxZ * fronLine){
+    if (z > maxZ * fronLine) {
         float temp = z - (maxZ * fronLine);
         particleAlpha = 1.0 - temp / (maxZ * (1.0 - fronLine));
     }
@@ -43,23 +45,28 @@ void main()
     v_FadeInColor = 1.0;
 
     float fadeIn = 0.4;
-    if (y / maxY < fadeIn){
+    if (y / maxY < fadeIn) {
         v_FadeInColor = y / fadeIn;
     }
-    if (u_Max.w == 1.0){
+    if (u_Max.w == 1.0) {
         float fadeOunt = 0.97;
-        if (y / maxY > fadeOunt && z > maxZ * fronLine){
+        if (y / maxY > fadeOunt && z > maxZ * fronLine) {
             v_FadeOutColor = 1.0 + (1.0 - z / maxZ) * 5.0 - 2.4 * (y / maxY - fadeOunt) / (1.0 - fadeOunt);
-            if (v_FadeOutColor < 0.0){
-                v_FadeOutColor = 0.0;
-            }
-            if (v_FadeOutColor > 1.0){
-                v_FadeOutColor = 1.0;
-            }
+            v_FadeOutColor = clamp(v_FadeOutColor, 0.0, 1.0);
         }
     }
+
+    // 绑定 u_Move.x（来自 motion.rotation）的克制微闪 + 轻微冷暖星色温
+    float hash = fract(sin(dot(a_Position.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    float twinkleWeight = smoothstep(5.0, 9.5, a_PointSize);
+    float twinkle = mix(1.0, 0.86 + 0.22 * (0.5 + 0.5 * sin(u_Move.x * 9.0 + hash * 6.28318)), twinkleWeight);
+    v_Sparkle = smoothstep(8.8, 11.2, a_PointSize);
+    v_Tint = hash < 0.33
+        ? vec3(0.86, 0.93, 1.0)
+        : (hash < 0.66 ? vec3(0.98, 0.99, 1.0) : vec3(1.0, 0.95, 0.86));
+
     gl_Position = combinedPosition;
     gl_PointSize = a_PointSize;
-    v_PointAlpha= a_PointAlpha * particleAlpha;
-    v_PlusAlpha= a_PlusAlpha;
+    v_PointAlpha = clamp(a_PointAlpha * particleAlpha * twinkle, 0.0, 1.0);
+    v_PlusAlpha = a_PlusAlpha;
 }

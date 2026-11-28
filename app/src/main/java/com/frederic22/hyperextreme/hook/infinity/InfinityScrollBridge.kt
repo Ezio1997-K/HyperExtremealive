@@ -1,6 +1,8 @@
 package com.frederic22.hyperextreme.hook.infinity
 
 import android.content.res.Resources
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -8,6 +10,8 @@ import com.frederic22.hyperextreme.data.InfinityFlag
 import com.frederic22.hyperextreme.hook.HookRuntime
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
+import java.lang.ref.WeakReference
+import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.ArrayDeque
 import java.util.Locale
@@ -18,21 +22,22 @@ import kotlin.math.abs
 /**
  * 运行在 `com.miui.miwallpaper` 进程的 Infinity 桌面输入桥：
  *
- * 将 `WallpaperService$Engine#onOffsetsChanged`（翻页偏移）与 `onTouchEvent`（跟手触摸）
- * 经由 `debug.hyperextreme.infinity_offset` / `infinity_touch` 桥接给 SystemUI 的 [InfinityRenderer]。
- *
- * 稳定性与完整度保障：
- * 1. Hook 回调内仅复制基础类型并入队，绝不在触摸/主线程直接写 `SystemProperties`；
- * 2. 单个后台守护线程异步消费并执行 `SystemProperties.set`，保留首次回读校验、失败停写与单次告警；
- * 3. `onOffsetsChanged` 16ms 节流窗口内保存最新翻页位置，窗口结束自动补发末次偏移，避免停手丢末帧；
- * 4. 触摸快照携带 `<seq>,<gestureId>,<action>,<downX>,<downY>,<x>,<y>,<pressed>`，即使接收端漏读
- *    `ACTION_DOWN` 仍可根据快照恢复拖动锚点与按压状态。
+ * 1. 优先 Hook `WallpaperService$Engine#doOffsetsChanged(boolean)`（反射读取框架同步好的
+ *    `mPendingXOffset / mPendingYOffset / mPendingXOffsetStep / mPendingYOffsetStep`）与
+ *    `dispatchPointer(MotionEvent)`，绕开 MIUI `ImageWallpaper$DesktopEngine` 覆写虚方法不调 `super` 的问题，
+ *    同时保留 `onOffsetsChanged` / `onTouchEvent` 作为降级兜底；
+ * 2. 仅对活跃的非锁屏桌面 `Engine`（弱引用管理）在启用桌面跟随时，在主线程动态补调
+ *    `setTouchEventsEnabled(true)` 与 `setOffsetNotificationsEnabled(true)`，并拦截宿主改回 `false`；
+ *    关闭 Infinity 或关闭「桌面滑动跟随」后自动还原为 `false`；
+ * 3. 单后台守护线程异步写 `debug.hyperextreme.infinity_offset` / `infinity_touch`，带首次回读校验、
+ *    16ms 节流与末次偏移补发。
  */
 internal object InfinityScrollBridge {
 
     private const val TAG = "INFINITY_SCROLL"
     private const val CLS_ENGINE = "android.service.wallpaper.WallpaperService\$Engine"
-    private const val ENABLE_CACHE_MS = 1000L
+    private const val ENABLE_CACHE_MS = 800L
+    private const val IDLE_FLAG_SYNC_MS = 1000L
     private const val THROTTLE_MS = 16L
     private const val MAX_DISCRETE_QUEUE = 8
 
@@ -56,12 +61,30 @@ internal object InfinityScrollBridge {
     private val seq = AtomicInteger(0)
     private val gestureSeq = AtomicInteger(0)
     private val writeFailedLogged = AtomicBoolean(false)
-    private val writeOkLogged = AtomicBoolean(false)
+    private val offsetOkLogged = AtomicBoolean(false)
+    private val touchOkLogged = AtomicBoolean(false)
     private val workerStarted = AtomicBoolean(false)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val internalFlagCall = ThreadLocal<Boolean>()
 
     @Volatile private var writeBlocked = false
     @Volatile private var enableCacheAt = 0L
     @Volatile private var enableCacheVal = false
+    @Volatile private var dispatchPointerHooked = false
+
+    // 活跃桌面 Engine 弱引用与标志同步状态
+    @Volatile private var desktopEngineRef: WeakReference<Any>? = null
+    @Volatile private var flagsApplied = false
+    @Volatile private var appliedEngineHash = 0
+
+    // 缓存 WallpaperService$Engine 反射成员
+    private var fieldPendingX: Field? = null
+    private var fieldPendingY: Field? = null
+    private var fieldPendingXStep: Field? = null
+    private var fieldPendingYStep: Field? = null
+    private var methodSetTouchEnabled: Method? = null
+    private var methodSetOffsetNotif: Method? = null
+    private var methodIsPreview: Method? = null
 
     private val queueLock = Object()
     private var pendingOffset: OffsetSample? = null
@@ -97,8 +120,65 @@ internal object InfinityScrollBridge {
             HookRuntime.log("$TAG 未找到 $CLS_ENGINE")
             return false
         }
-        var count = 0
+        resolveEngineReflection(engineCls)
 
+        var count = 0
+        val hookedNames = ArrayList<String>(8)
+
+        // 1. 优先 Hook 框架统一调度入口：doOffsetsChanged(boolean)
+        if (fieldPendingX != null && fieldPendingY != null &&
+            fieldPendingXStep != null && fieldPendingYStep != null
+        ) {
+            runCatching {
+                val m = engineCls.getDeclaredMethod("doOffsetsChanged", Boolean::class.javaPrimitiveType)
+                m.isAccessible = true
+                module.hook(m).intercept(object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val engine = chain.getThisObject()
+                        if (isDesktopEngine(engine)) {
+                            captureAndSyncEngine(engine)
+                            if (!writeBlocked && isBridgeEnabled()) {
+                                readPendingOffsets(engine)
+                            }
+                        }
+                        return chain.proceed()
+                    }
+                })
+                count++
+                hookedNames.add("doOffsetsChanged")
+            }.onFailure {
+                HookRuntime.log("$TAG 挂 doOffsetsChanged 失败：${it.javaClass.simpleName}: ${it.message}")
+            }
+        }
+
+        // 2. 优先 Hook 框架统一触摸入口：dispatchPointer(MotionEvent)
+        // 注意：AOSP dispatchPointer 末尾会 recycle(event)，因此必须在 proceed 前提取坐标
+        runCatching {
+            val m = engineCls.getDeclaredMethod("dispatchPointer", MotionEvent::class.java)
+            m.isAccessible = true
+            module.hook(m).intercept(object : XposedInterface.Hooker {
+                override fun intercept(chain: XposedInterface.Chain): Any? {
+                    val engine = chain.getThisObject()
+                    if (isDesktopEngine(engine)) {
+                        captureAndSyncEngine(engine)
+                        if (!writeBlocked && isBridgeEnabled()) {
+                            runCatching {
+                                val ev = chain.getArgs().firstOrNull { it is MotionEvent } as? MotionEvent
+                                if (ev != null) enqueueTouch(engine, ev)
+                            }
+                        }
+                    }
+                    return chain.proceed()
+                }
+            })
+            dispatchPointerHooked = true
+            count++
+            hookedNames.add("dispatchPointer")
+        }.onFailure {
+            HookRuntime.log("$TAG 挂 dispatchPointer 失败：${it.javaClass.simpleName}: ${it.message}")
+        }
+
+        // 3. 兜底 Hook：onOffsetsChanged
         runCatching {
             val m = engineCls.getDeclaredMethod(
                 "onOffsetsChanged",
@@ -112,17 +192,21 @@ internal object InfinityScrollBridge {
             m.isAccessible = true
             module.hook(m).intercept(object : XposedInterface.Hooker {
                 override fun intercept(chain: XposedInterface.Chain): Any? {
-                    if (!writeBlocked && isBridgeEnabled()) {
-                        runCatching {
-                            val args = chain.getArgs()
-                            val x = args.getOrNull(0) as? Float
-                            val y = args.getOrNull(1) as? Float
-                            val xStep = args.getOrNull(2) as? Float
-                            val yStep = args.getOrNull(3) as? Float
-                            if (x != null && y != null && xStep != null && yStep != null &&
-                                x.isFinite() && y.isFinite() && xStep.isFinite() && yStep.isFinite()
-                            ) {
-                                enqueueOffset(x, y, xStep, yStep)
+                    val engine = chain.getThisObject()
+                    if (isDesktopEngine(engine)) {
+                        captureAndSyncEngine(engine)
+                        if (!writeBlocked && isBridgeEnabled()) {
+                            runCatching {
+                                val args = chain.getArgs()
+                                val x = args.getOrNull(0) as? Float
+                                val y = args.getOrNull(1) as? Float
+                                val xStep = args.getOrNull(2) as? Float
+                                val yStep = args.getOrNull(3) as? Float
+                                if (x != null && y != null && xStep != null && yStep != null &&
+                                    x.isFinite() && y.isFinite() && xStep.isFinite() && yStep.isFinite()
+                                ) {
+                                    enqueueOffset(x, y, xStep, yStep)
+                                }
                             }
                         }
                     }
@@ -130,20 +214,24 @@ internal object InfinityScrollBridge {
                 }
             })
             count++
+            hookedNames.add("onOffsetsChanged")
         }.onFailure {
             HookRuntime.log("$TAG 挂 onOffsetsChanged 失败：${it.javaClass.simpleName}: ${it.message}")
         }
 
+        // 4. 兜底 Hook：onTouchEvent（仅当 dispatchPointer 未挂上时消费，避免重复入队）
         runCatching {
             val m = engineCls.getDeclaredMethod("onTouchEvent", MotionEvent::class.java)
             m.isAccessible = true
             module.hook(m).intercept(object : XposedInterface.Hooker {
                 override fun intercept(chain: XposedInterface.Chain): Any? {
-                    if (!writeBlocked && isBridgeEnabled()) {
-                        runCatching {
-                            val ev = chain.getArgs().firstOrNull { it is MotionEvent } as? MotionEvent
-                            if (ev != null) {
-                                enqueueTouch(chain.getThisObject(), ev)
+                    val engine = chain.getThisObject()
+                    if (!dispatchPointerHooked && isDesktopEngine(engine)) {
+                        captureAndSyncEngine(engine)
+                        if (!writeBlocked && isBridgeEnabled()) {
+                            runCatching {
+                                val ev = chain.getArgs().firstOrNull { it is MotionEvent } as? MotionEvent
+                                if (ev != null) enqueueTouch(engine, ev)
                             }
                         }
                     }
@@ -151,15 +239,171 @@ internal object InfinityScrollBridge {
                 }
             })
             count++
+            hookedNames.add("onTouchEvent")
         }.onFailure {
             HookRuntime.log("$TAG 挂 onTouchEvent 失败：${it.javaClass.simpleName}: ${it.message}")
         }
 
+        // 5. 生命周期采集（捕获活跃的桌面 Engine，无需重启 miwallpaper 即可动态同步开关）
+        val captureHooker = object : XposedInterface.Hooker {
+            override fun intercept(chain: XposedInterface.Chain): Any? {
+                val res = chain.proceed()
+                val engine = chain.getThisObject()
+                if (isDesktopEngine(engine)) {
+                    captureAndSyncEngine(engine)
+                }
+                return res
+            }
+        }
+        hookOptional(module, engineCls, "onCreate", arrayOf(SurfaceHolder::class.java), captureHooker)
+        hookOptional(module, engineCls, "onVisibilityChanged", arrayOf(Boolean::class.javaPrimitiveType!!), captureHooker)
+        hookOptional(
+            module,
+            engineCls,
+            "onSurfaceChanged",
+            arrayOf(
+                SurfaceHolder::class.java,
+                Int::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!,
+            ),
+            captureHooker,
+        )
+
+        // 6. 拦截宿主把桌面 Engine 的触摸 / 偏移通知改回 false
+        val keepFlagTrueHooker = object : XposedInterface.Hooker {
+            override fun intercept(chain: XposedInterface.Chain): Any? {
+                if (internalFlagCall.get() == true) return chain.proceed()
+                val engine = chain.getThisObject()
+                if (isDesktopEngine(engine)) {
+                    rememberDesktopEngine(engine)
+                    if (isBridgeEnabled()) {
+                        val args = chain.getArgs()
+                        val idx = args.indexOfFirst { it is Boolean }
+                        if (idx >= 0 && args[idx] == false) {
+                            val replaced = args.toMutableList()
+                            replaced[idx] = true
+                            return chain.proceed(replaced.toTypedArray())
+                        }
+                    }
+                }
+                return chain.proceed()
+            }
+        }
+        hookOptional(module, engineCls, "setTouchEventsEnabled", arrayOf(Boolean::class.javaPrimitiveType!!), keepFlagTrueHooker)
+        hookOptional(module, engineCls, "setOffsetNotificationsEnabled", arrayOf(Boolean::class.javaPrimitiveType!!), keepFlagTrueHooker)
+
         if (count > 0) {
             ensureWorker()
-            HookRuntime.log("$TAG 已挂上 $count 个桌面输入桥 hook（异步单线程队列 + 末次偏移补发 + 快照手势恢复）")
+            HookRuntime.log("$TAG 已挂上 ${hookedNames.joinToString(", ")} + 桌面引擎触摸/偏移标志动态管理")
         }
         return count > 0
+    }
+
+    private fun resolveEngineReflection(engineCls: Class<*>) {
+        fieldPendingX = findField(engineCls, "mPendingXOffset")
+        fieldPendingY = findField(engineCls, "mPendingYOffset")
+        fieldPendingXStep = findField(engineCls, "mPendingXOffsetStep")
+        fieldPendingYStep = findField(engineCls, "mPendingYOffsetStep")
+        methodSetTouchEnabled = runCatching {
+            engineCls.getMethod("setTouchEventsEnabled", Boolean::class.javaPrimitiveType).apply {
+                isAccessible = true
+            }
+        }.getOrNull()
+        methodSetOffsetNotif = runCatching {
+            engineCls.getMethod("setOffsetNotificationsEnabled", Boolean::class.javaPrimitiveType).apply {
+                isAccessible = true
+            }
+        }.getOrNull()
+        methodIsPreview = runCatching {
+            engineCls.getMethod("isPreview").apply { isAccessible = true }
+        }.getOrNull()
+    }
+
+    private fun findField(cls: Class<*>, name: String): Field? = runCatching {
+        cls.getDeclaredField(name).apply { isAccessible = true }
+    }.getOrNull()
+
+    private fun hookOptional(
+        module: XposedModule,
+        cls: Class<*>,
+        name: String,
+        params: Array<Class<*>>,
+        hooker: XposedInterface.Hooker,
+    ) {
+        runCatching {
+            val m = cls.getDeclaredMethod(name, *params)
+            m.isAccessible = true
+            module.hook(m).intercept(hooker)
+        }
+    }
+
+    private fun isDesktopEngine(engine: Any?): Boolean {
+        if (engine == null) return false
+        val preview = runCatching { methodIsPreview?.invoke(engine) as? Boolean }.getOrDefault(false) ?: false
+        if (preview) return false
+        val name = engine.javaClass.name.lowercase(Locale.US)
+        if (name.contains("keyguard") ||
+            name.contains("pictorial") ||
+            name.contains("lockscreen") ||
+            name.contains("aod")
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private fun rememberDesktopEngine(engine: Any) {
+        val current = desktopEngineRef?.get()
+        if (current !== engine) {
+            desktopEngineRef = WeakReference(engine)
+        }
+    }
+
+    private fun captureAndSyncEngine(engine: Any?) {
+        if (engine == null) return
+        rememberDesktopEngine(engine)
+        syncDesktopFlags(engine, isBridgeEnabled())
+    }
+
+    private fun syncDesktopFlags(engine: Any?, enable: Boolean) {
+        if (engine == null) return
+        val hash = System.identityHashCode(engine)
+        if (enable && flagsApplied && appliedEngineHash == hash) return
+        if (!enable && !flagsApplied) return
+        mainHandler.post {
+            val target = desktopEngineRef?.get() ?: engine
+            val targetHash = System.identityHashCode(target)
+            if (enable && flagsApplied && appliedEngineHash == targetHash) return@post
+            if (!enable && !flagsApplied) return@post
+            internalFlagCall.set(true)
+            try {
+                methodSetTouchEnabled?.invoke(target, enable)
+                methodSetOffsetNotif?.invoke(target, enable)
+                flagsApplied = enable
+                appliedEngineHash = if (enable) targetHash else 0
+                HookRuntime.log(
+                    "$TAG 桌面引擎(${target.javaClass.simpleName}) 已${if (enable) "开启" else "还原"}触摸与偏移通知",
+                )
+            } catch (t: Throwable) {
+                HookRuntime.log("$TAG 同步桌面引擎标志失败（enable=$enable）：${t.message}")
+            } finally {
+                internalFlagCall.set(false)
+            }
+        }
+    }
+
+    private fun readPendingOffsets(engine: Any?) {
+        if (engine == null) return
+        runCatching {
+            val x = fieldPendingX?.getFloat(engine) ?: return
+            val y = fieldPendingY?.getFloat(engine) ?: return
+            val xStep = fieldPendingXStep?.getFloat(engine) ?: return
+            val yStep = fieldPendingYStep?.getFloat(engine) ?: return
+            if (x.isFinite() && y.isFinite() && xStep.isFinite() && yStep.isFinite()) {
+                enqueueOffset(x, y, xStep, yStep)
+            }
+        }
     }
 
     private fun isBridgeEnabled(): Boolean {
@@ -170,6 +414,7 @@ internal object InfinityScrollBridge {
         val on = active && gesture
         enableCacheVal = on
         enableCacheAt = now
+        desktopEngineRef?.get()?.let { syncDesktopFlags(it, on) }
         return on
     }
 
@@ -268,7 +513,7 @@ internal object InfinityScrollBridge {
                     pendingOffset = null
                     pendingMove = null
                     discreteTouches.clear()
-                    runCatching { queueLock.wait() }
+                    runCatching { queueLock.wait(IDLE_FLAG_SYNC_MS) }
                     return@synchronized
                 }
                 val now = SystemClock.elapsedRealtime()
@@ -299,10 +544,14 @@ internal object InfinityScrollBridge {
                     }
                 }
                 if (offToSend == null && touchToSend == null) {
-                    runCatching {
-                        if (waitMs > 0L) queueLock.wait(waitMs) else queueLock.wait()
-                    }
+                    val sleepMs = if (waitMs > 0L) waitMs else IDLE_FLAG_SYNC_MS
+                    runCatching { queueLock.wait(sleepMs) }
                 }
+            }
+
+            // 空闲时也按 1s 周期检查开关变化，及时动态开启/还原桌面引擎标志
+            if (desktopEngineRef?.get() != null) {
+                isBridgeEnabled()
             }
 
             if (writeBlocked) continue
@@ -326,7 +575,7 @@ internal object InfinityScrollBridge {
         lastStepY = o.yStep
         val id = seq.incrementAndGet()
         val payload = String.format(Locale.US, "%d,%.4f,%.4f,%.4f,%.4f", id, o.x, o.y, o.xStep, o.yStep)
-        setPropertySafe(InfinityFlag.PROP_OFFSET, payload)
+        setPropertySafe(InfinityFlag.PROP_OFFSET, payload, offsetOkLogged)
     }
 
     private fun sendTouch(t: TouchSample) {
@@ -346,7 +595,7 @@ internal object InfinityScrollBridge {
             t.y,
             if (t.pressed) 1 else 0,
         )
-        setPropertySafe(InfinityFlag.PROP_TOUCH, payload)
+        setPropertySafe(InfinityFlag.PROP_TOUCH, payload, touchOkLogged)
     }
 
     private fun surfaceSize(engine: Any?): Pair<Float, Float> {
@@ -363,16 +612,16 @@ internal object InfinityScrollBridge {
         return dm.widthPixels.coerceAtLeast(1).toFloat() to dm.heightPixels.coerceAtLeast(1).toFloat()
     }
 
-    private fun setPropertySafe(key: String, value: String) {
+    private fun setPropertySafe(key: String, value: String, okFlag: AtomicBoolean) {
         if (writeBlocked) return
         val method = setPropMethod ?: return
-        val firstAttempt = !writeOkLogged.get()
+        val firstAttempt = !okFlag.get()
         runCatching {
             method.invoke(null, key, value)
             if (firstAttempt) {
                 val readback = HookRuntime.systemProperty(key).trim()
                 if (readback == value) {
-                    if (writeOkLogged.compareAndSet(false, true)) {
+                    if (okFlag.compareAndSet(false, true)) {
                         HookRuntime.log("$TAG 首次写入成功（$key=$value）")
                     }
                 } else {

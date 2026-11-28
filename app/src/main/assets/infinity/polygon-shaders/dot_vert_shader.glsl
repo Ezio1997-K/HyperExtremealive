@@ -11,6 +11,7 @@ attribute float aStartTime;
 attribute float aEndTime;
 
 varying vec4 vColor;
+varying float vSparkle;
 
 void main()
 {
@@ -26,10 +27,11 @@ void main()
 
     zPos = (near + zPos) / near; // 0 ~ 2 range
     distanceAlpha += zPos * 0.3;
-    zPos = zPos * 1.65 * uPointSizeRatio;
-    if (zPos < 2.0) zPos = 2.0;
-    else if (zPos > 7.0) zPos = 7.0;
-	gl_PointSize = zPos;
+    float pt = clamp(zPos * 2.15 * uPointSizeRatio, 2.8, 10.5);
+    gl_PointSize = pt;
+
+    float hash = fract(sin(dot(aPosition.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    vSparkle = smoothstep(7.4, 9.8, pt) * step(0.84, hash);
 
     if (aGroup >= 0.0) {
         float groupAlpha = uGroupAlpha[int(aGroup)];
@@ -37,11 +39,21 @@ void main()
         if (aEndTime <= groupAlpha) {
             blankingAlpha = 1.0;
         } else if (aStartTime <= groupAlpha) {
-            blankingAlpha = (sin(15.7075 * (groupAlpha - aStartTime) - 1.571) + 1.4) / 2.4; // 1 / 0.6 * PI, 0.5 * PI
+            blankingAlpha = (sin(15.7075 * (groupAlpha - aStartTime) - 1.571) + 1.4) / 2.4;
         }
 
-        vColor = vec4(aColor.r + uOverBrightness, aColor.g + uOverBrightness, aColor.b + uOverBrightness, (aColor.a + uOverBrightness) * blankingAlpha * distanceAlpha);
+        vColor = vec4(
+            aColor.r + uOverBrightness,
+            aColor.g + uOverBrightness,
+            aColor.b + uOverBrightness,
+            (aColor.a + uOverBrightness) * blankingAlpha * distanceAlpha
+        );
     } else {
-        vColor = vec4(aColor.r + uOverBrightness, aColor.g + uOverBrightness, aColor.b + uOverBrightness, (aColor.a + uOverBrightness) * distanceAlpha);
+        vColor = vec4(
+            aColor.r + uOverBrightness,
+            aColor.g + uOverBrightness,
+            aColor.b + uOverBrightness,
+            (aColor.a + uOverBrightness) * distanceAlpha
+        );
     }
 }

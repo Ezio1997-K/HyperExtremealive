@@ -675,6 +675,7 @@ class HookEntry : XposedModule() {
             var lastDark = false
             var lastGesture = true
             var lastGyro = true
+            var lastAodBrightness = 0f
             var musicYielded = false
             var lastStartAt = 0L
             var aodOn = true
@@ -716,12 +717,16 @@ class HookEntry : XposedModule() {
                     val gyro = HookRuntime.systemProperty(
                         com.frederic22.hyperextreme.data.InfinityFlag.PROP_GYRO,
                     ).trim() != "0"
+                    val aodBrightness = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.InfinityFlag.PROP_AOD_BRIGHTNESS,
+                    ).trim().toFloatOrNull()?.takeIf { it.isFinite() && it > 0.01f } ?: 0f
 
                     if (!active || !com.frederic22.hyperextreme.data.InfinityStyleSpec.supports(variant)) {
                         if (lastVariant > 0 || com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.isRunning()) {
                             HookRuntime.log("INFINITY 开关=关或样式无效（active=$active variant=$variant）→ 停止渲染器")
                             com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.stop()
                             lastVariant = 0
+                            lastAodBrightness = 0f
                             musicYielded = false
                         }
                         continue
@@ -734,6 +739,7 @@ class HookEntry : XposedModule() {
                                 HookRuntime.log("INFINITY 息屏显示已关闭 → 停止渲染器")
                                 com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.stop()
                                 lastVariant = 0
+                                lastAodBrightness = 0f
                                 musicYielded = false
                             }
                         }
@@ -765,23 +771,30 @@ class HookEntry : XposedModule() {
                                 val ctx = HookRuntime.appContext()
                                 if (ctx != null) {
                                     HookRuntime.log(
-                                        "INFINITY 开关=开 variant=$variant dark=$dark gesture=$gesture gyro=$gyro → 启动渲染器",
+                                        "INFINITY 开关=开 variant=$variant dark=$dark gesture=$gesture " +
+                                            "gyro=$gyro aodBright=${"%.2f".format(aodBrightness)} → 启动渲染器",
                                     )
                                     com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.start(
-                                        ctx, variant, dark, gesture, gyro,
+                                        ctx, variant, dark, gesture, gyro, aodBrightness,
                                     )
                                     lastVariant = variant
                                     lastDark = dark
                                     lastGesture = gesture
                                     lastGyro = gyro
+                                    lastAodBrightness = aodBrightness
                                     lastStartAt = System.currentTimeMillis()
                                 }
-                            } else if (dark != lastDark || gesture != lastGesture || gyro != lastGyro) {
+                            } else if (dark != lastDark ||
+                                gesture != lastGesture ||
+                                gyro != lastGyro ||
+                                kotlin.math.abs(aodBrightness - lastAodBrightness) > 0.005f
+                            ) {
                                 lastDark = dark
                                 lastGesture = gesture
                                 lastGyro = gyro
+                                lastAodBrightness = aodBrightness
                                 com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.applyOptions(
-                                    dark, gesture, gyro,
+                                    dark, gesture, gyro, aodBrightness,
                                 )
                             }
                         }
@@ -989,6 +1002,11 @@ class HookEntry : XposedModule() {
         // 只推状态给 `AliveRenderer.onScrimState`，不接管任何系统行为。
         results["Alive三态状态源"] = attempt("Alive-scrim 状态") {
             AliveScrim.install(this, loader)
+        }
+        // 「Infinity 专属息屏亮度遮罩」：仅在 Infinity 运行且用户开启自定义息屏亮度时，
+        // 将 SystemUI 原生半透明 AOD 压暗遮罩（0 < scrim < 1）清零，由 GL 曝光后处理接管。
+        results["Infinity-AOD遮罩"] = attempt("Infinity-AOD遮罩") {
+            com.frederic22.hyperextreme.hook.infinity.InfinityAodScrim.install(this, loader)
         }
         // **一处都没挂上就不占幂等位** —— 关键：上一版是"进函数就置位"，结果用错的 loader
         // 试一次（四处全"未找到"）之后，`onPackageReady` 带着正确 loader 再来就被挡回了。

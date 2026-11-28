@@ -47,6 +47,7 @@ object InfinityControl {
             dark = prefs.infinityDark,
             gesture = prefs.infinityGesture,
             gyro = prefs.infinityGyro,
+            aodBrightness = 0f,
         )
         syncLauncherScroll(app, enable = false)
         if (restartProcess) WallpaperProc.scheduleKill(RESTART_DELAY_MS)

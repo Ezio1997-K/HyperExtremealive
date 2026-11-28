@@ -1,5 +1,6 @@
 package com.frederic22.hyperextreme.data
 
+import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
@@ -15,7 +16,7 @@ object InfinityFlag {
     /** 1 = 生效，0 = 关闭。 */
     const val PROP_ACTIVE = "debug.hyperextreme.infinity_active"
 
-    /** 当前生效样式编号（801 / 807 / 814；关闭时为 0）。 */
+    /** 当前生效样式编号（801–820；关闭时为 0）。 */
     const val PROP_VARIANT = "debug.hyperextreme.infinity_variant"
 
     /** 1 = 深色压暗（0.75×），0 = 原亮度。 */
@@ -26,6 +27,9 @@ object InfinityFlag {
 
     /** 1 = 启用陀螺仪倾斜视差，0 = 关闭。 */
     const val PROP_GYRO = "debug.hyperextreme.infinity_gyro"
+
+    /** Infinity 专属息屏曝光倍率（"0" = 关闭/跟随原生；"0.25" ~ "5.00" = 自定义曝光倍率）。 */
+    const val PROP_AOD_BRIGHTNESS = "debug.hyperextreme.infinity_aod_brightness"
 
     /** 渲染器是否真的已挂载并出帧（1 = 运行中，诊断用）。 */
     const val PROP_RENDERING = "debug.hyperextreme.infinity_rendering"
@@ -46,12 +50,26 @@ object InfinityFlag {
         dark: Boolean = false,
         gesture: Boolean = true,
         gyro: Boolean = true,
+        aodBrightness: Float = 0f,
     ) {
+        val brightStr = if (active && aodBrightness > 0.01f) {
+            String.format(
+                Locale.US,
+                "%.2f",
+                aodBrightness.coerceIn(
+                    MaskPrefs.INFINITY_AOD_BRIGHTNESS_MIN,
+                    MaskPrefs.INFINITY_AOD_BRIGHTNESS_MAX,
+                ),
+            )
+        } else {
+            "0"
+        }
         val script = "setprop $PROP_ACTIVE ${if (active) 1 else 0}; " +
             "setprop $PROP_VARIANT ${if (active) variant else 0}; " +
             "setprop $PROP_DARK ${if (dark) 1 else 0}; " +
             "setprop $PROP_GESTURE ${if (gesture) 1 else 0}; " +
-            "setprop $PROP_GYRO ${if (gyro) 1 else 0}"
+            "setprop $PROP_GYRO ${if (gyro) 1 else 0}; " +
+            "setprop $PROP_AOD_BRIGHTNESS $brightStr"
         serialExecutor.execute {
             val r = runCatching { RootShell.run(script) }.getOrNull()
             if (r == null || !r.ok) {

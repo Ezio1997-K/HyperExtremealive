@@ -191,7 +191,7 @@ internal class InfinityDesktopFollow(private var home: Boolean) {
 
     fun x(): Float = x
     fun y(): Float = y
-    fun active(): Boolean = x != targetX() || y != targetY()
+    fun active(): Boolean = dragging || x != targetX() || y != targetY()
 
     private fun approach(value: Float, target: Float, blend: Float): Float {
         val next = value + (target - value) * blend
