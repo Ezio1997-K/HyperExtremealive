@@ -173,6 +173,7 @@ internal object SpatialUnlockFade {
                     RasterRenderer.fadeOutOnUnlock()
                     // Alive 壁纸同理。
                     AliveRenderer.fadeOutOnUnlock()
+                    com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.fadeOutOnUnlock()
                     if (enabled()) {
                         logOnce("fade-exit", "解锁退场动画开始 → 启动解锁淡出")
                         SpatialRenderer.fadeOutOnUnlock()
@@ -231,6 +232,11 @@ internal object SpatialUnlockFade {
                         if (showing) RasterRenderer.resetAlpha() else RasterRenderer.fadeOutOnUnlock()
                         // Alive 壁纸同一条时机
                         if (showing) AliveRenderer.resetAlpha() else AliveRenderer.fadeOutOnUnlock()
+                        if (showing) {
+                            com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.resetAlpha()
+                        } else {
+                            com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.fadeOutOnUnlock()
+                        }
                     }
                     if (!enabled()) return result
                     when {
@@ -278,6 +284,7 @@ internal object SpatialUnlockFade {
                     if (chain.getArgs().filterIsInstance<Boolean>().firstOrNull() == true) {
                         RasterRenderer.resetAlpha()
                         AliveRenderer.resetAlpha()
+                        com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.resetAlpha()
                     }
                     if (chain.getArgs().filterIsInstance<Boolean>().firstOrNull() == true && enabled()) {
                         logOnce("reset-on", "亮屏 → alpha 复位 1")

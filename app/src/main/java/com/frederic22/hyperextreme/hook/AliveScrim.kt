@@ -57,6 +57,7 @@ internal object AliveScrim {
                             // `sCoverMode` 在解锁后仍是 true，桌面态必须**不让路**。
                             runCatching { Coexist.noteScrim(st) }
                             runCatching { AliveRenderer.onScrimState(st) }
+                            runCatching { com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.onScrimState(st) }
                         }
                         return r
                     }

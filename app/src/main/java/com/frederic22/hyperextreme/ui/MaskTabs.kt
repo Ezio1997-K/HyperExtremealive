@@ -480,6 +480,11 @@ internal fun FunctionHome(onOpen: (DetailPage) -> Unit) {
             onClick = { onOpen(DetailPage.AliveWallpaper) },
         )
         AppEntryCard(
+            packageName = MiuiWallpaperPackageName,
+            title = "Infinity壁纸",
+            onClick = { onOpen(DetailPage.InfinityWallpaper) },
+        )
+        AppEntryCard(
             packageName = SystemUiPackageName,
             title = "系统界面",
             onClick = { onOpen(DetailPage.SystemUi) },
@@ -617,6 +622,7 @@ private fun RunningWallpaperCard(
         WallpaperChain.SPATIAL -> DetailPage.SpatialWallpaper
         WallpaperChain.RASTER -> DetailPage.RasterWallpaper
         WallpaperChain.ALIVE -> DetailPage.AliveWallpaper
+        WallpaperChain.INFINITY -> DetailPage.InfinityWallpaper
     }
     val summary = when (current.chain) {
         WallpaperChain.SPATIAL, WallpaperChain.RASTER ->
@@ -1499,6 +1505,10 @@ internal fun SettingsTab(
                 onCheckedChange = { state.applyVerbose(it) },
             )
         }
+
+        // 「日志录制」：独立手动抓日志与打包导出（100% 复用 Miuix 卡片与按钮）。
+        SmallTitle(text = "日志录制")
+        LogCaptureCard()
     }
 
     AppGlassDialog(

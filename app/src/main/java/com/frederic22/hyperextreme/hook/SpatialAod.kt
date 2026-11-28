@@ -114,6 +114,16 @@ internal object SpatialAod {
                         )
                         return null
                     }
+                    if (show == false && com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.isRunning()) {
+                        runCatching {
+                            com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.onEnterAod(black ?: 1f)
+                        }
+                        log(
+                            "Infinity 在跑 ⇒ 拦下 doWallpaperBlackAnim（不压黑，" +
+                                "black=${"%.2f".format(black ?: 1f)}）",
+                        )
+                        return null
+                    }
                     val result = chain.proceed()
                     if (show == null || black == null) return result
                     // 诊断：每次调用的 show/black 都要能复盘（状态跳变必打，同状态 2s 一条）。
@@ -132,6 +142,14 @@ internal object SpatialAod {
                     // Alive 壁纸也吃同一个时机（没在跑就是空操作）。
                     runCatching {
                         if (show) AliveRenderer.onExitAod() else AliveRenderer.onEnterAod(black)
+                    }
+                    // Infinity 壁纸同理（没在跑就是空操作）。
+                    runCatching {
+                        if (show) {
+                            com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.onExitAod()
+                        } else {
+                            com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.onEnterAod(black)
+                        }
                     }
                     if (!enabled()) return result
                     runCatching {

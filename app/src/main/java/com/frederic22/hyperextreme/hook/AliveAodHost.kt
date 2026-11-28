@@ -4,6 +4,7 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.view.View
 import com.frederic22.hyperextreme.data.AliveFlag
+import com.frederic22.hyperextreme.data.InfinityFlag
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 
@@ -160,7 +161,8 @@ internal object AliveAodHost {
     private fun isAlive(): Boolean {
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - aliveAt < CACHE_MS) return aliveValue
-        aliveValue = HookRuntime.systemProperty(AliveFlag.PROP_ACTIVE) == "1"
+        aliveValue = HookRuntime.systemProperty(AliveFlag.PROP_ACTIVE) == "1" ||
+            HookRuntime.systemProperty(InfinityFlag.PROP_ACTIVE) == "1"
         aliveAt = now
         return aliveValue
     }

@@ -405,6 +405,57 @@ class MaskPrefs(context: Context) {
         prefs.edit().putString(KEY_ALIVE_FP, value).commit()
     }
 
+    // ───────────────────────────── Infinity 壁纸 ─────────────────────────────
+
+    /** 当前生效的 Infinity 样式编号（801 / 807 / 814；0 = 未应用）。 */
+    val infinityActiveVariant: Int
+        get() = prefs.getInt(KEY_INFINITY_ACTIVE, 0)
+
+    fun setInfinityActiveVariant(variant: Int) {
+        prefs.edit().putInt(KEY_INFINITY_ACTIVE, variant).commit()
+    }
+
+    /** Infinity 深色压暗模式（默认关）。 */
+    val infinityDark: Boolean
+        get() = prefs.getBoolean(KEY_INFINITY_DARK, false)
+
+    fun setInfinityDark(value: Boolean) {
+        prefs.edit().putBoolean(KEY_INFINITY_DARK, value).commit()
+    }
+
+    /** Infinity 桌面滑动跟随 / 翻页视差（默认开）。 */
+    val infinityGesture: Boolean
+        get() = prefs.getBoolean(KEY_INFINITY_GESTURE, true)
+
+    fun setInfinityGesture(value: Boolean) {
+        prefs.edit().putBoolean(KEY_INFINITY_GESTURE, value).commit()
+    }
+
+    /** Infinity 陀螺仪倾斜视差（默认开）。 */
+    val infinityGyro: Boolean
+        get() = prefs.getBoolean(KEY_INFINITY_GYRO, true)
+
+    fun setInfinityGyro(value: Boolean) {
+        prefs.edit().putBoolean(KEY_INFINITY_GYRO, value).commit()
+    }
+
+    /** Infinity 壁纸基准指纹。 */
+    val infinityWallpaperFp: String
+        get() = prefs.getString(KEY_INFINITY_FP, "").orEmpty()
+
+    fun setInfinityWallpaperFp(value: String) {
+        if (value == infinityWallpaperFp) return
+        prefs.edit().putString(KEY_INFINITY_FP, value).commit()
+    }
+
+    /** 启用 Infinity 桌面跟随前备份的 MIUI `pref_key_wallpaper_screen_scrolled_span` 原值（Int.MIN_VALUE = 无备份）。 */
+    val infinityScrollBackup: Int
+        get() = prefs.getInt(KEY_INFINITY_SCROLL_BACKUP, Int.MIN_VALUE)
+
+    fun setInfinityScrollBackup(value: Int) {
+        prefs.edit().putInt(KEY_INFINITY_SCROLL_BACKUP, value).commit()
+    }
+
     /**
      * hook 现在是否还在保护这份注入。
      *
@@ -1068,6 +1119,14 @@ class MaskPrefs(context: Context) {
         const val KEY_ALIVE_ACTIVE = "alive_active_id"
         const val KEY_ALIVE_GROUP_ORDER = "alive_group_order"
         const val KEY_ALIVE_FP = "alive_wallpaper_fp"
+
+        /** Infinity 壁纸：当前样式编号 / 选项 / 基准 / 桌面滚动开关备份。 */
+        const val KEY_INFINITY_ACTIVE = "infinity_active_variant"
+        const val KEY_INFINITY_DARK = "infinity_dark"
+        const val KEY_INFINITY_GESTURE = "infinity_gesture"
+        const val KEY_INFINITY_GYRO = "infinity_gyro"
+        const val KEY_INFINITY_FP = "infinity_wallpaper_fp"
+        const val KEY_INFINITY_SCROLL_BACKUP = "infinity_scroll_backup"
 
         /**
          * **挂载模式**（2026-10-30）：空间壁纸怎么加载。

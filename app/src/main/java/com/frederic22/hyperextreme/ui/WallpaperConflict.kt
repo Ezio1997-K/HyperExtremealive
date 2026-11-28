@@ -2,6 +2,7 @@ package com.frederic22.hyperextreme.ui
 
 import android.content.Context
 import com.frederic22.hyperextreme.data.AliveControl
+import com.frederic22.hyperextreme.data.InfinityControl
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.RasterControl
 import com.frederic22.hyperextreme.data.SpatialControl
@@ -23,6 +24,7 @@ internal enum class WallpaperChain {
     SPATIAL,
     RASTER,
     ALIVE,
+    INFINITY,
 }
 
 /** 同一条链的两种挂载方式（只有空间 / 光栅有；视差只有 hook 一条）。 */
@@ -43,6 +45,7 @@ internal data class RunningWallpaper(
             WallpaperChain.SPATIAL -> "空间壁纸"
             WallpaperChain.RASTER -> "光栅壁纸"
             WallpaperChain.ALIVE -> "Alive壁纸"
+            WallpaperChain.INFINITY -> "Infinity壁纸"
         }
 }
 
@@ -106,6 +109,10 @@ internal object WallpaperConflict {
         // Alive 只有 HOOK 一条链（要 AOD 动画，系统壁纸服务那条路做不了）。
         if (prefs.aliveActiveId.isNotEmpty()) {
             out.add(RunningWallpaper(WallpaperChain.ALIVE, WallpaperMode.HOOK))
+        }
+        // Infinity 只有 HOOK 一条链（独立 SystemUI GLES30 渲染器）。
+        if (prefs.infinityActiveVariant > 0) {
+            out.add(RunningWallpaper(WallpaperChain.INFINITY, WallpaperMode.HOOK))
         }
         return out
     }
@@ -177,6 +184,7 @@ internal object WallpaperConflict {
                 RasterControl.disable(ctx, null)
             }
             WallpaperChain.ALIVE -> AliveControl.disable(ctx, null)
+            WallpaperChain.INFINITY -> InfinityControl.disable(ctx, null)
         }
     }
 
@@ -187,6 +195,7 @@ internal object WallpaperConflict {
             WallpaperChain.SPATIAL -> "空间壁纸"
             WallpaperChain.RASTER -> "光栅壁纸"
             WallpaperChain.ALIVE -> "Alive壁纸"
+            WallpaperChain.INFINITY -> "Infinity壁纸"
         }
         return "当前${other.label}已生效，应用${selfLabel}需先关闭"
     }

@@ -180,6 +180,8 @@ internal fun CoverCarousel(
      * 推理要 7~10s，中途删掉正在处理的那张会让结果无处可写。
      */
     allowDelete: Boolean = true,
+    /** 是否在最左侧显示「新建」卡（默认 true；内置只读壁纸列表如 Infinity 传 false）。 */
+    showNewCard: Boolean = true,
     /**
      * 「清除全部」请求号（2026-11-07）：页面点「清除所有空间壁纸及缓存 / 清除所有光栅壁纸组合」时 +1。
      *
@@ -280,8 +282,9 @@ internal fun CoverCarousel(
                 if (first == null) Float.NaN else first.index - first.offset / pageStep
             }
         }
+        val maxPageIndex = if (showNewCard) items.size else (items.size - 1).coerceAtLeast(0)
         // 页数会随增删变化，但 `settledPage` 必须是**单实例**（否则每项 remember 会抓着旧对象）。
-        val pageCountState = rememberUpdatedState(items.size)
+        val pageCountState = rememberUpdatedState(maxPageIndex)
         // 只有「已经吸附到位」才认页号：滚动中一律 -1，避免按钮文案在滑动过程中乱跳。
         // `remember(centerPos)` 是必须的：布局尺寸变化时会重建 `centerPos` 这个 State 实例，
         // 这里若还抓着旧实例，判定就永远停在旧坐标上。
@@ -354,10 +357,10 @@ internal fun CoverCarousel(
         // 用临界阻尼弹簧收尾（带速度连续性，先快后慢、不过冲）。
         // `rememberSnapFlingBehavior` 是"能甩几页甩几页"，没有阻尼也没有一页的限制，
         // 所以这里自己实现（用户 2026-11-03：「手指滑一下会甩老远，没有阻尼和吸附感」）。
-        val fling = remember(pageStep, items.size) {
+        val fling = remember(pageStep, maxPageIndex) {
             SnapPageFlingBehavior(
                 pageStep = pageStep,
-                lastPage = items.size,
+                lastPage = maxPageIndex,
                 centerOf = { centerPos.value },
                 triggerVelocity = with(density) { FLING_TRIGGER_VELOCITY.toPx() },
             )
@@ -410,25 +413,27 @@ internal fun CoverCarousel(
             // 清除全部的淡出期间冻结滚动：起点是"点下清除那一刻"量的，滚了就对不上。
             userScrollEnabled = !clearing,
         ) {
-            item(key = "new") {
-                // 「新建」卡同样**只有居中时才可点**（2026-11-05 用户要求：
-                // 列表里只有中间那张能点，侧卡点了完全无响应，切换靠滑）。
-                val newSettled by remember(centerPos, shiftToken) {
-                    derivedStateOf {
-                        settledPage.value == 0 && !shifting && !clearing && !reflowing
+            if (showNewCard) {
+                item(key = "new") {
+                    // 「新建」卡同样**只有居中时才可点**（2026-11-05 用户要求：
+                    // 列表里只有中间那张能点，侧卡点了完全无响应，切换靠滑）。
+                    val newSettled by remember(centerPos, shiftToken) {
+                        derivedStateOf {
+                            settledPage.value == 0 && !shifting && !clearing && !reflowing
+                        }
                     }
+                    NewCard(
+                        cardW = cardW,
+                        cardH = cardH,
+                        radius = radius,
+                        modifier = itemTransform(0),
+                        enabled = newSettled,
+                        onClick = { haptic(); onNew() },
+                    )
                 }
-                NewCard(
-                    cardW = cardW,
-                    cardH = cardH,
-                    radius = radius,
-                    modifier = itemTransform(0),
-                    enabled = newSettled,
-                    onClick = { haptic(); onNew() },
-                )
             }
             itemsIndexed(items, key = { _, it -> it.id }) { i, item ->
-                val page = i + 1
+                val page = if (showNewCard) i + 1 else i
                 // 删除钮只在「居中 + 吸附到位 + 补位动画播完 + 非当前应用」时出现。
                 // ⚠️ 判定放在**每一项自己的** derivedStateOf 里：`settledPage` 一变，
                 //    只有"离开中心"和"进入中心"这两项的结果会变 ⇒ 只有它们重组，

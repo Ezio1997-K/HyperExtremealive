@@ -211,6 +211,12 @@ internal object HomeCover {
                     if (id.isEmpty()) return@runCatching null
                     AliveStore.list(ctx).firstOrNull { it.id == id }?.coverFile
                 }
+
+                WallpaperChain.INFINITY -> {
+                    val v = prefs.infinityActiveVariant
+                    if (v <= 0) return@runCatching null
+                    InfinityStyleSpec.coverFile(ctx, v)
+                }
             }
         }.getOrNull()
     }

@@ -219,6 +219,9 @@ class MaskProvider : ContentProvider() {
                 // 换壁纸检测。只有 LSPosed 一条链，判据就是 id 非空；没有开关。
                 putBoolean(KEY_ALIVE_ACTIVE, prefs.aliveActiveId.isNotEmpty())
                 putString(KEY_ALIVE_FP, prefs.aliveWallpaperFp)
+                // 「Infinity 壁纸」的开启状态与壁纸基准（供 aod 侧换壁纸自动关闭检测）。
+                putBoolean(KEY_INFINITY_ACTIVE, prefs.infinityActiveVariant > 0)
+                putString(KEY_INFINITY_FP, prefs.infinityWallpaperFp)
                 // 「视差效果覆盖桌面」（2026-10-21）—— 消费方：miwallpaper / SystemUI 的解锁动画抑制。
                 putBoolean(KEY_PARALLAX_COVER_DESKTOP, prefs.parallaxCoverDesktop)
                 // 「强制锁屏元素深浅模式」—— 主开关 + 6 个元素的档位（消费方：SystemUI 侧的深浅注入）。
@@ -436,6 +439,19 @@ class MaskProvider : ContentProvider() {
                 Bundle.EMPTY
             }
 
+            // 换壁纸 → 无条件关闭 Infinity 壁纸（与 Alive 同语义）。
+            METHOD_INFINITY_AUTO_OFF -> {
+                InfinityControl.disable(appContext, "检测到壁纸变化，Infinity壁纸已自动关闭")
+                Bundle.EMPTY
+            }
+
+            // 只更新「Infinity 壁纸基准」（惰性补记 / 判据升级用）。
+            METHOD_INFINITY_FP -> {
+                val value = extras?.getString(KEY_INFINITY_FP).orEmpty()
+                if (value.isNotEmpty()) prefs.setInfinityWallpaperFp(value)
+                Bundle.EMPTY
+            }
+
             // **壁纸进程重启 → 无条件关闭当前那条链**（2026-11-15，用户要求）。
             //
             // 为什么必须关：我们的层是壁纸 leash 的子层，进程一重启父层连同子层一起销毁，
@@ -457,6 +473,11 @@ class MaskProvider : ContentProvider() {
                 AliveControl.disable(
                     appContext,
                     "因壁纸进程重启，Alive壁纸已自动关闭",
+                    restartProcess = false,
+                )
+                InfinityControl.disable(
+                    appContext,
+                    "因壁纸进程重启，Infinity壁纸已自动关闭",
                     restartProcess = false,
                 )
                 Bundle.EMPTY
@@ -574,6 +595,10 @@ class MaskProvider : ContentProvider() {
         const val METHOD_ALIVE_AUTO_OFF = "alive_auto_off"
         const val METHOD_ALIVE_FP = "alive_fp"
 
+        /** Infinity 壁纸：换壁纸自动关闭 + 更新基准。 */
+        const val METHOD_INFINITY_AUTO_OFF = "infinity_auto_off"
+        const val METHOD_INFINITY_FP = "infinity_fp"
+
         /**
          * **壁纸进程重启 → 无条件关闭当前在用的那条链**（2026-11-15）。
          *
@@ -634,6 +659,10 @@ class MaskProvider : ContentProvider() {
         /** Alive 壁纸：是否生效 + 壁纸基准（2026-11-07）。 */
         const val KEY_ALIVE_ACTIVE = "alive_active"
         const val KEY_ALIVE_FP = "alive_wallpaper_fp"
+
+        /** Infinity 壁纸：是否生效 + 壁纸基准。 */
+        const val KEY_INFINITY_ACTIVE = "infinity_active"
+        const val KEY_INFINITY_FP = "infinity_wallpaper_fp"
 
         /** 「视差效果覆盖桌面」（2026-10-21 加，默认关）。 */
         const val KEY_PARALLAX_COVER_DESKTOP = "parallax_cover_desktop"

@@ -16,6 +16,10 @@
     <!-- 检查更新（2026-11-16）：只用于 GET 一次 Gitee 的 UPDATE.json（GitHub 仅兜底）。
          **不上传任何信息、不请求任何第三方统计**。normal 权限，安装即授予。 -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 手动抓日志前台服务与通知提示（仅用户主动开始录制时使用）。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <queries>
         <package android:name="com.miui.aod" />
@@ -64,6 +68,27 @@
             android:authorities="com.frederic22.hyperextreme.aicr"
             android:exported="false"
             android:grantUriPermissions="true" />
+
+        <!-- 手动抓日志导出压缩包的系统分享通道。 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/log_file_paths" />
+        </provider>
+
+        <!-- 手动抓日志前台保活服务（specialUse 诊断录制）。 -->
+        <service
+            android:name=".service.LogCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="log_capture" />
+        </service>
 
         <!--
           启动遮罩（2026-10-29）：**没有 setContentView** 的空 Activity，窗口内容就是

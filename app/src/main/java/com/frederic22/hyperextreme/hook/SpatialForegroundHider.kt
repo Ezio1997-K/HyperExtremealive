@@ -117,11 +117,14 @@ internal object SpatialForegroundHider {
             com.frederic22.hyperextreme.data.AliveFlag.PROP_DEPTH,
         ).trim() == "1"
         aliveDepthOn = aliveDepth
-        val v = spatialOn || rasterOn || aliveActive
+        val infinityActive = HookRuntime.systemProperty(
+            com.frederic22.hyperextreme.data.InfinityFlag.PROP_ACTIVE,
+        ).trim() == "1"
+        val v = spatialOn || rasterOn || aliveActive || infinityActive
         if (v != cacheValue) {
             log(
                 "开关 -> $v（空间=$spatialOn[$active/$scope] 光栅=$rasterOn[$rasterActive/$rasterScope] " +
-                    "Alive=$aliveActive/景深=$aliveDepth）",
+                    "Alive=$aliveActive/景深=$aliveDepth Infinity=$infinityActive）",
             )
         }
         cacheAt = now

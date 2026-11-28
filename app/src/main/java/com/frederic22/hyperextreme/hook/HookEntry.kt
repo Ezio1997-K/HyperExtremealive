@@ -110,6 +110,9 @@ class HookEntry : XposedModule() {
             // **关掉系统对壁纸 leash 的 zoom-out**（2026-11-15）：它只缩放我们这些 leash 子层，
             // 系统壁纸自己有 `Wallpaper Transform wrapper` 补偿 ⇒ 真机「进桌面时有轻微摆动缩放」。
             guard("壁纸 zoom-off") { WallpaperZoomOff.install(this, param.classLoader) }
+            guard("Infinity 桌面滚动桥") {
+                com.frederic22.hyperextreme.hook.infinity.InfinityScrollBridge.install(this, param.classLoader)
+            }
             return
         }
         if (param.packageName == AICR_PACKAGE) {
@@ -663,6 +666,128 @@ class HookEntry : XposedModule() {
                     }
                 } catch (t: Throwable) {
                     HookRuntime.log("ALIVE 轮询异常：${t.javaClass.simpleName}: ${t.message}")
+                }
+            }
+        }.apply { isDaemon = true }.start()
+        // 「Infinity 壁纸」独立渲染器开关轮询（与 Alive / 空间 / 光栅完全隔离）。
+        Thread {
+            var lastVariant = 0
+            var lastDark = false
+            var lastGesture = true
+            var lastGyro = true
+            var musicYielded = false
+            var lastStartAt = 0L
+            var aodOn = true
+            var aodOff = false
+            var tick = 0
+            HookRuntime.log(
+                "INFINITY 轮询已启动（监听属性 ${com.frederic22.hyperextreme.data.InfinityFlag.PROP_ACTIVE}）",
+            )
+            while (true) {
+                try {
+                    synchronized(Coexist.tickLock) {
+                        runCatching { Coexist.tickLock.wait(250L) }
+                    }
+                    tick++
+                    if (tick % 8 == 1) {
+                        val c = HookRuntime.appContext()
+                        if (c != null) {
+                            aodOn = runCatching {
+                                android.provider.Settings.Secure.getInt(
+                                    c.contentResolver,
+                                    com.frederic22.hyperextreme.data.AodState.KEY_ENABLED,
+                                    0,
+                                ) == 1
+                            }.getOrDefault(true)
+                        }
+                    }
+                    val active = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.InfinityFlag.PROP_ACTIVE,
+                    ).trim() == "1"
+                    val variant = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.InfinityFlag.PROP_VARIANT,
+                    ).trim().toIntOrNull() ?: 0
+                    val dark = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.InfinityFlag.PROP_DARK,
+                    ).trim() == "1"
+                    val gesture = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.InfinityFlag.PROP_GESTURE,
+                    ).trim() != "0"
+                    val gyro = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.InfinityFlag.PROP_GYRO,
+                    ).trim() != "0"
+
+                    if (!active || !com.frederic22.hyperextreme.data.InfinityStyleSpec.supports(variant)) {
+                        if (lastVariant > 0 || com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.isRunning()) {
+                            HookRuntime.log("INFINITY 开关=关或样式无效（active=$active variant=$variant）→ 停止渲染器")
+                            com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.stop()
+                            lastVariant = 0
+                            musicYielded = false
+                        }
+                        continue
+                    }
+
+                    if (!aodOn) {
+                        if (!aodOff) {
+                            aodOff = true
+                            if (lastVariant > 0) {
+                                HookRuntime.log("INFINITY 息屏显示已关闭 → 停止渲染器")
+                                com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.stop()
+                                lastVariant = 0
+                                musicYielded = false
+                            }
+                        }
+                    } else {
+                        if (aodOff) {
+                            aodOff = false
+                            HookRuntime.log("INFINITY 息屏显示已开启 → 按属性恢复")
+                        }
+                        if (Coexist.musicCoverOn) {
+                            if (!musicYielded) {
+                                musicYielded = true
+                                HookRuntime.log("INFINITY MC 全屏封面 → 淡掉锁屏份")
+                                com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.fadeOutAndStop()
+                            }
+                        } else {
+                            if (musicYielded) {
+                                musicYielded = false
+                                HookRuntime.log("INFINITY MC 封面已撤 → 锁屏份恢复")
+                                com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.resumeFromMusic()
+                            }
+                            if (lastVariant > 0 &&
+                                !com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.isRunning() &&
+                                System.currentTimeMillis() - lastStartAt > 3000L
+                            ) {
+                                HookRuntime.log("INFINITY 渲染器已不在运行 → 重置记录，重新拉起")
+                                lastVariant = 0
+                            }
+                            if (variant != lastVariant) {
+                                val ctx = HookRuntime.appContext()
+                                if (ctx != null) {
+                                    HookRuntime.log(
+                                        "INFINITY 开关=开 variant=$variant dark=$dark gesture=$gesture gyro=$gyro → 启动渲染器",
+                                    )
+                                    com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.start(
+                                        ctx, variant, dark, gesture, gyro,
+                                    )
+                                    lastVariant = variant
+                                    lastDark = dark
+                                    lastGesture = gesture
+                                    lastGyro = gyro
+                                    lastStartAt = System.currentTimeMillis()
+                                }
+                            } else if (dark != lastDark || gesture != lastGesture || gyro != lastGyro) {
+                                lastDark = dark
+                                lastGesture = gesture
+                                lastGyro = gyro
+                                com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.applyOptions(
+                                    dark, gesture, gyro,
+                                )
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    HookRuntime.log("INFINITY 轮询异常：${t.javaClass.simpleName}: ${t.message}")
                 }
             }
         }.apply { isDaemon = true }.start()
