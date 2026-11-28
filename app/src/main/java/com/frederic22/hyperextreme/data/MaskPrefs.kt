@@ -503,6 +503,95 @@ class MaskPrefs(context: Context) {
         prefs.edit().putInt(KEY_INFINITY_SCROLL_BACKUP, value).commit()
     }
 
+    // ───────────────────────────── Alive 动态壁纸 ─────────────────────────────
+
+    /** 当前生效的 Alive 动态样式编号（4 / 201 / 401；0 = 未应用）。 */
+    val adynActiveVariant: Int
+        get() = prefs.getInt(KEY_ADYN_ACTIVE, 0)
+
+    fun setAdynActiveVariant(variant: Int) {
+        prefs.edit().putInt(KEY_ADYN_ACTIVE, variant).commit()
+    }
+
+    /** 各 Alive 动态系列上次选中的样式编号（用于二级页系列卡记忆展示）。 */
+    internal fun adynSelectedVariant(family: AliveDynamicStyleSpec.Family): Int {
+        val key = when (family) {
+            AliveDynamicStyleSpec.Family.COSMIC -> KEY_ADYN_SELECTED_COSMIC
+            AliveDynamicStyleSpec.Family.BUBBLE -> KEY_ADYN_SELECTED_BUBBLE
+            AliveDynamicStyleSpec.Family.VIDEO -> KEY_ADYN_SELECTED_VIDEO
+        }
+        val saved = prefs.getInt(key, family.defaultVariant)
+        return if (AliveDynamicStyleSpec.familyOf(saved) == family) saved else family.defaultVariant
+    }
+
+    internal fun setAdynSelectedVariant(family: AliveDynamicStyleSpec.Family, variant: Int) {
+        if (AliveDynamicStyleSpec.familyOf(variant) != family) return
+        val key = when (family) {
+            AliveDynamicStyleSpec.Family.COSMIC -> KEY_ADYN_SELECTED_COSMIC
+            AliveDynamicStyleSpec.Family.BUBBLE -> KEY_ADYN_SELECTED_BUBBLE
+            AliveDynamicStyleSpec.Family.VIDEO -> KEY_ADYN_SELECTED_VIDEO
+        }
+        prefs.edit().putInt(key, variant).commit()
+    }
+
+    /** Alive 动态壁纸深色外观（默认关）。 */
+    val adynDark: Boolean
+        get() = prefs.getBoolean(KEY_ADYN_DARK, false)
+
+    fun setAdynDark(value: Boolean) {
+        prefs.edit().putBoolean(KEY_ADYN_DARK, value).commit()
+    }
+
+    /** Alive 动态壁纸桌面保持锁屏态（Cosmic / Bubble 有效，默认关）。 */
+    val adynKeepLock: Boolean
+        get() = prefs.getBoolean(KEY_ADYN_KEEP_LOCK, false)
+
+    fun setAdynKeepLock(value: Boolean) {
+        prefs.edit().putBoolean(KEY_ADYN_KEEP_LOCK, value).commit()
+    }
+
+    /** Alive 动态壁纸持续流动（默认开；关闭后转场/交互结束自动停帧省电）。 */
+    val adynContinuous: Boolean
+        get() = prefs.getBoolean(KEY_ADYN_CONTINUOUS, true)
+
+    fun setAdynContinuous(value: Boolean) {
+        prefs.edit().putBoolean(KEY_ADYN_CONTINUOUS, value).commit()
+    }
+
+    /** Alive 动态壁纸自定义息屏亮度开关（默认关）。 */
+    val adynAodBrightnessOn: Boolean
+        get() = prefs.getBoolean(KEY_ADYN_AOD_BRIGHTNESS_ON, false)
+
+    fun setAdynAodBrightnessOn(value: Boolean) {
+        prefs.edit().putBoolean(KEY_ADYN_AOD_BRIGHTNESS_ON, value).commit()
+    }
+
+    /** Alive 动态壁纸息屏画面曝光倍率（0.25× ~ 5.00×，默认 1.50×）。 */
+    val adynAodBrightness: Float
+        get() = prefs.getFloat(KEY_ADYN_AOD_BRIGHTNESS, INFINITY_AOD_BRIGHTNESS_DEFAULT)
+            .coerceIn(INFINITY_AOD_BRIGHTNESS_MIN, INFINITY_AOD_BRIGHTNESS_MAX)
+
+    fun setAdynAodBrightness(value: Float) {
+        prefs.edit()
+            .putFloat(
+                KEY_ADYN_AOD_BRIGHTNESS,
+                value.coerceIn(INFINITY_AOD_BRIGHTNESS_MIN, INFINITY_AOD_BRIGHTNESS_MAX),
+            )
+            .commit()
+    }
+
+    val effectiveAdynAodBrightness: Float
+        get() = if (adynAodBrightnessOn) adynAodBrightness else 0f
+
+    /** Alive 动态壁纸基准指纹。 */
+    val adynWallpaperFp: String
+        get() = prefs.getString(KEY_ADYN_FP, "").orEmpty()
+
+    fun setAdynWallpaperFp(value: String) {
+        if (value == adynWallpaperFp) return
+        prefs.edit().putString(KEY_ADYN_FP, value).commit()
+    }
+
     /**
      * hook 现在是否还在保护这份注入。
      *
@@ -1182,6 +1271,18 @@ class MaskPrefs(context: Context) {
         const val KEY_INFINITY_GYRO = "infinity_gyro"
         const val KEY_INFINITY_FP = "infinity_wallpaper_fp"
         const val KEY_INFINITY_SCROLL_BACKUP = "infinity_scroll_backup"
+
+        /** Alive 动态壁纸：当前样式 / 系列记忆 / 选项 / 息屏亮度 / 基准。 */
+        const val KEY_ADYN_ACTIVE = "adyn_active_variant"
+        const val KEY_ADYN_SELECTED_COSMIC = "adyn_selected_cosmic"
+        const val KEY_ADYN_SELECTED_BUBBLE = "adyn_selected_bubble"
+        const val KEY_ADYN_SELECTED_VIDEO = "adyn_selected_video"
+        const val KEY_ADYN_DARK = "adyn_dark"
+        const val KEY_ADYN_KEEP_LOCK = "adyn_keep_lock"
+        const val KEY_ADYN_CONTINUOUS = "adyn_continuous"
+        const val KEY_ADYN_AOD_BRIGHTNESS_ON = "adyn_aod_brightness_on"
+        const val KEY_ADYN_AOD_BRIGHTNESS = "adyn_aod_brightness"
+        const val KEY_ADYN_FP = "adyn_wallpaper_fp"
 
         /**
          * **挂载模式**（2026-10-30）：空间壁纸怎么加载。

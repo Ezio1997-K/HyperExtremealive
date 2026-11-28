@@ -1,0 +1,966 @@
+package com.frederic22.hyperextreme.hook.alivedynamic
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.res.AssetManager
+import android.content.res.Resources
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.PowerManager
+import android.os.SystemClock
+import android.view.Choreographer
+import android.view.Surface
+import com.frederic22.hyperextreme.data.AliveDynamicFlag
+import com.frederic22.hyperextreme.data.AliveDynamicStyleSpec
+import com.frederic22.hyperextreme.hook.Coexist
+import com.frederic22.hyperextreme.hook.HookRuntime
+import com.frederic22.hyperextreme.hook.KeyguardContentGate
+import com.frederic22.hyperextreme.hook.SpatialForegroundHider
+import com.frederic22.hyperextreme.hook.infinity.InfinityAodExposure
+import kotlin.math.abs
+import kotlin.math.min
+
+/**
+ * Alive 动态壁纸独立 SystemUI GLES30 / MediaCodec 渲染器（阶段 1B-1 MVP：4 / 201 / 401）。
+ *
+ * 与阶段 1A 的 [com.frederic22.hyperextreme.hook.AliveRenderer] 及阶段 1C 的
+ * [com.frederic22.hyperextreme.hook.infinity.InfinityRenderer] **完全隔离**
+ * （独立 GL 线程、独立 EGL3 上下文、独立 `he-adyn-lock` / `he-adyn-desk` SurfaceControl），
+ * 同时完整复用阶段 1C 验证通过的稳定性基线：
+ * 1. `@Volatile handler` + 可取消 `postDelayed` 重试挂载（绝不在 GL 线程 `Thread.sleep`）；
+ * 2. 创建 `Surface` 后立即登记 `Mount`，异常时无原生句柄泄漏；
+ * 3. 转场双层同画 + 800ms 解锁锁存防过期 `KEYGUARD` 回弹 + `change()` 后立即 `advance()` 锚定起点；
+ * 4. 严格管理视频硬解 `MediaCodec` 可见态：灭屏/AOD、MC 让路、切换/停用立即 `stop/release`；
+ * 5. `Coexist` 150ms 平滑淡出/淡入锁屏份 + `effectiveAlpha` 门控 + 独立 AOD 曝光后处理。
+ */
+internal object AliveDynamicRenderer {
+
+    private const val TAG = "ALIVE_DYN"
+    private const val MODULE_PACKAGE = "com.frederic22.hyperextreme"
+    private const val REMOUNT_DEBOUNCE_MS = 500L
+    private const val MOUNT_RETRY_DELAY_MS = 250L
+    private const val MAX_MOUNT_RETRIES = 24
+    private const val UNLOCK_LATCH_MS = 800L
+    private const val MUSIC_FADE_MS = 150L
+    private const val AOD_BOOST_DELAY_MS = 550L
+    private const val AOD_RAMP_MS = 650L
+
+    private class Mount(
+        val locked: Boolean,
+        val sc: android.view.SurfaceControl,
+        val surface: Surface,
+        var eglSurface: EGLSurface? = null,
+    )
+
+    private var thread: HandlerThread? = null
+    @Volatile private var handler: Handler? = null
+    private var choreographer: Choreographer? = null
+
+    @Volatile private var runningVariant = 0
+    @Volatile private var musicYielded = false
+    @Volatile private var aodActive = false
+    @Volatile private var aodBrightnessConfig = 0f
+
+    private var appCtx: Context? = null
+    private var screenW = 0
+    private var screenH = 0
+
+    private val mounts = ArrayList<Mount>(2)
+    private var sharedLeash = false
+    private var attachedLeashSig: String? = null
+    private var lastRemountAt = 0L
+    private var mountGeneration = 0
+    private var mountRetryTask: Runnable? = null
+
+    private var display: EGLDisplay? = null
+    private var context: EGLContext? = null
+    private var eglConfig: EGLConfig? = null
+
+    private var scene: AliveDynamicScene? = null
+    private val aodExposure = InfinityAodExposure()
+
+    /** 当前场景态：0 = AOD，1 = 锁屏，2 = 桌面。 */
+    private var sceneMode = 1
+    private var unlockLatchUntil = 0L
+    private var enteredAodAtMs = 0L
+    private var darkMode = false
+    private var keepLockMode = false
+    private var continuousMode = true
+
+    private var currentLockAlpha = 1f
+    private var currentDeskAlpha = 1f
+    private var musicFadeTick: Runnable? = null
+
+    private var dirty = true
+    private var framePosted = false
+    private var swapCount = 0
+    private var swapErr = 0
+
+    private var screenReceiver: BroadcastReceiver? = null
+    private var musicListenerInstalled = false
+
+    fun isRunning(): Boolean = runningVariant > 0
+
+    /** 仅当 Alive 动态壁纸正在运行且开启自定义息屏亮度时返回 true，供 SystemUI AOD 遮罩钩子门控。 */
+    fun hasCustomAodBrightness(): Boolean = runningVariant > 0 && aodBrightnessConfig > 0.01f
+
+    fun start(
+        ctx: Context,
+        variant: Int,
+        dark: Boolean,
+        keepLock: Boolean,
+        continuous: Boolean,
+        aodBrightness: Float = 0f,
+    ) {
+        if (!AliveDynamicStyleSpec.supports(variant)) {
+            HookRuntime.log("$TAG 不支持的动态样式编号：$variant")
+            return
+        }
+        val h = ensureHandler()
+        h.post {
+            if (runningVariant == variant && dark == darkMode && keepLock == keepLockMode && scene != null) {
+                applyLiveOptionsInternal(continuous, aodBrightness)
+                return@post
+            }
+            if (runningVariant > 0 || scene != null || display != null || mounts.isNotEmpty()) {
+                stopInternal("切换或重建 $runningVariant → $variant")
+            }
+            runCatching {
+                startInternal(ctx, variant, dark, keepLock, continuous, aodBrightness)
+            }.onFailure {
+                HookRuntime.log("$TAG 启动失败（variant=$variant）：${it.javaClass.simpleName}: ${it.message}")
+                stopInternal("启动失败")
+            }
+        }
+    }
+
+    fun applyLiveOptions(continuous: Boolean, aodBrightness: Float = 0f) {
+        handler?.post {
+            if (runningVariant <= 0) return@post
+            applyLiveOptionsInternal(continuous, aodBrightness)
+        }
+    }
+
+    fun stop() {
+        handler?.post { stopInternal("外部关闭") }
+    }
+
+    @Synchronized
+    private fun ensureHandler(): Handler {
+        handler?.let { return it }
+        val t = HandlerThread("he-adyn-gl").apply { start() }
+        thread = t
+        return Handler(t.looper).also { handler = it }
+    }
+
+    private fun startInternal(
+        ctx: Context,
+        variant: Int,
+        dark: Boolean,
+        keepLock: Boolean,
+        continuous: Boolean,
+        aodBrightness: Float,
+    ) {
+        val t0 = SystemClock.elapsedRealtime()
+        appCtx = ctx.applicationContext ?: ctx
+        choreographer = runCatching { Choreographer.getInstance() }.getOrNull()
+
+        val dm = Resources.getSystem().displayMetrics
+        screenW = dm.widthPixels.coerceAtLeast(1)
+        screenH = dm.heightPixels.coerceAtLeast(1)
+
+        darkMode = dark
+        keepLockMode = keepLock
+        continuousMode = continuous
+        aodBrightnessConfig = if (aodBrightness > 0.01f) aodBrightness else 0f
+        aodActive = false
+        musicYielded = false
+        cancelMusicFade()
+        currentLockAlpha = 1f
+        currentDeskAlpha = 1f
+        unlockLatchUntil = 0L
+        enteredAodAtMs = 0L
+        swapCount = 0
+        swapErr = 0
+
+        val assets = openModuleAssets(appCtx!!)
+            ?: error("无法加载模块 APK assets（$MODULE_PACKAGE）")
+
+        initEgl()
+
+        for (locked in booleanArrayOf(true, false)) {
+            val name = if (locked) "he-adyn-lock" else "he-adyn-desk"
+            val sc = android.view.SurfaceControl.Builder()
+                .setName(name)
+                .setBufferSize(screenW, screenH)
+                .build()
+            val surface = try {
+                Surface(sc)
+            } catch (t: Throwable) {
+                removeSurfaceControl(sc)
+                throw t
+            }
+            val mount = Mount(locked, sc, surface, null)
+            mounts.add(mount)
+            val es = EGL14.eglCreateWindowSurface(
+                display, eglConfig, surface, intArrayOf(EGL14.EGL_NONE), 0,
+            )
+            check(es != null && es != EGL14.EGL_NO_SURFACE) { "eglCreateWindowSurface 失败（$name）" }
+            mount.eglSurface = es
+        }
+        check(EGL14.eglMakeCurrent(display, mounts[0].eglSurface, mounts[0].eglSurface, context)) {
+            "eglMakeCurrent 失败"
+        }
+
+        val desktop = readShowingDesktop(appCtx!!)
+        sceneMode = if (desktop) 2 else 1
+        val glHandler = handler!!
+        val created = AliveDynamicScene.create(
+            assets = assets,
+            variant = variant,
+            dark = darkMode,
+            keepLock = keepLockMode,
+            continuous = continuousMode,
+            width = screenW,
+            height = screenH,
+            initialScene = sceneMode,
+            glHandler = glHandler,
+            invalidate = {
+                dirty = true
+                scheduleFrame()
+            },
+        )
+        created.advance(System.nanoTime(), continuousMode)
+        scene = created
+        runningVariant = variant
+
+        // 首帧先画（视频场景会自动画 PNG 缩略图，零黑屏）
+        drawMounts(both = true)
+
+        watchScreen(appCtx!!)
+        if (!musicListenerInstalled) {
+            musicListenerInstalled = true
+            Coexist.addListener { handler?.post { onMusicChanged() } }
+        }
+
+        attachOrScheduleRetry(initial = true, startedAt = t0)
+    }
+
+    private fun onAttachedReady(startedAt: Long?) {
+        if (runningVariant <= 0) return
+        if (Coexist.musicCoverOn) {
+            musicYielded = true
+            currentLockAlpha = 0f
+            currentDeskAlpha = 1f
+            applyAlphaBoth(0f, 1f)
+            HookRuntime.log("$TAG 挂载完成时 MC 封面已在锁屏上 ⇒ 锁屏份让路（0 / 1）")
+        } else {
+            applyInitialAlpha()
+        }
+        syncSceneVisibility()
+        AliveDynamicFlag.pushRendering(true)
+        runCatching { SpatialForegroundHider.refresh() }
+        dirty = false
+        drawMounts(both = true)
+        if (shouldKeepDrawing()) scheduleFrame()
+
+        if (startedAt != null) {
+            HookRuntime.log(
+                "$TAG 渲染器已启动：variant=$runningVariant scene=$sceneMode dark=$darkMode " +
+                    "keepLock=$keepLockMode continuous=$continuousMode aodBright=${"%.2f".format(aodBrightnessConfig)} " +
+                    "${screenW}×${screenH} mounts=${mounts.size} shared=$sharedLeash " +
+                    "(${SystemClock.elapsedRealtime() - startedAt}ms)",
+            )
+        }
+    }
+
+    private fun initEgl() {
+        val d = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        check(d != null && d != EGL14.EGL_NO_DISPLAY) { "eglGetDisplay 失败" }
+        val ver = IntArray(2)
+        check(EGL14.eglInitialize(d, ver, 0, ver, 1)) { "eglInitialize 失败" }
+        display = d
+
+        val cfg3 = intArrayOf(
+            EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+            EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_DEPTH_SIZE, 16,
+            EGL14.EGL_NONE,
+        )
+        val cfg2 = intArrayOf(
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+            EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_DEPTH_SIZE, 16,
+            EGL14.EGL_NONE,
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val num = IntArray(1)
+        val chosen = (EGL14.eglChooseConfig(d, cfg3, 0, configs, 0, 1, num, 0) && num[0] > 0) ||
+            (EGL14.eglChooseConfig(d, cfg2, 0, configs, 0, 1, num, 0) && num[0] > 0)
+        check(chosen && configs[0] != null) { "eglChooseConfig (ES3+Depth) 失败" }
+        eglConfig = configs[0]
+
+        val ctx = EGL14.eglCreateContext(
+            d, eglConfig, EGL14.EGL_NO_CONTEXT,
+            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0,
+        )
+        check(ctx != null && ctx != EGL14.EGL_NO_CONTEXT) { "eglCreateContext (ES3) 失败" }
+        context = ctx
+    }
+
+    private fun applyLiveOptionsInternal(continuous: Boolean, aodBrightness: Float) {
+        val nextBright = if (aodBrightness > 0.01f) aodBrightness else 0f
+        val changed = continuous != continuousMode || abs(nextBright - aodBrightnessConfig) > 0.005f
+        continuousMode = continuous
+        aodBrightnessConfig = nextBright
+        scene?.setContinuous(continuous)
+        if (sceneMode == 0 && nextBright > 0.01f && enteredAodAtMs == 0L) {
+            enteredAodAtMs = SystemClock.elapsedRealtime() - AOD_BOOST_DELAY_MS - AOD_RAMP_MS
+        }
+        if (changed) {
+            dirty = true
+            drawMounts(both = true)
+            scheduleFrame()
+            HookRuntime.log("$TAG 实时更新参数：continuous=$continuous aodBright=${"%.2f".format(nextBright)}")
+        }
+    }
+
+    /** 统一驱动视频硬解器可见态：灭屏/AOD/MC 让路立即停用释放，唤醒/恢复重建续播。 */
+    private fun syncSceneVisibility() {
+        val visible = runningVariant > 0 &&
+            screenOn() &&
+            !aodActive &&
+            sceneMode != 0 &&
+            !(musicYielded && sceneMode != 2)
+        scene?.setVisible(visible)
+    }
+
+    // ───────────────────────────── 三态回调 ─────────────────────────────
+
+    fun onScrimState(state: String) {
+        handler?.post {
+            if (runningVariant <= 0) return@post
+            when {
+                state.contains("AOD") || state.contains("PULSING") -> {
+                    if (!aodActive || sceneMode != 0) {
+                        enterAodInternal("scrim=$state")
+                    }
+                }
+                state.contains("UNLOCKED") -> {
+                    checkLeashFresh("解锁")
+                    transitionTo(2, animate = true, reason = "scrim=$state")
+                }
+                state.contains("KEYGUARD") -> {
+                    if (!screenOn()) return@post
+                    if (sceneMode == 2 && SystemClock.elapsedRealtime() < unlockLatchUntil) {
+                        return@post
+                    }
+                    val lockNow = KeyguardContentGate.state == KeyguardContentGate.STATE_KEYGUARD ||
+                        KeyguardContentGate.state == KeyguardContentGate.STATE_SHADE_LOCKED
+                    if (lockNow && (aodActive || sceneMode != 1)) {
+                        aodActive = false
+                        transitionTo(1, animate = true, reason = "scrim=$state")
+                    }
+                }
+            }
+        }
+    }
+
+    fun onEnterAod(black: Float) {
+        handler?.post {
+            if (runningVariant <= 0) return@post
+            if (!aodActive || sceneMode != 0) {
+                enterAodInternal("doWallpaperBlackAnim(${"%.2f".format(black)})")
+            }
+        }
+    }
+
+    fun onExitAod() {
+        handler?.post {
+            if (runningVariant <= 0) return@post
+            checkLeashFresh("出AOD")
+            aodActive = false
+            if (sceneMode == 0) {
+                transitionTo(1, animate = true, reason = "onExitAod")
+            } else {
+                syncSceneVisibility()
+            }
+        }
+    }
+
+    fun fadeOutOnUnlock() {
+        handler?.post {
+            if (runningVariant <= 0) return@post
+            aodActive = false
+            if (sceneMode != 2) {
+                transitionTo(2, animate = true, reason = "fadeOutOnUnlock")
+            } else {
+                unlockLatchUntil = SystemClock.elapsedRealtime() + UNLOCK_LATCH_MS
+            }
+        }
+    }
+
+    fun resetAlpha() {
+        handler?.post {
+            if (runningVariant <= 0) return@post
+            applyAlphaBoth(1f, 1f)
+            if (screenOn() && !aodActive && sceneMode == 0) {
+                transitionTo(1, animate = true, reason = "resetAlpha")
+            } else {
+                syncSceneVisibility()
+            }
+        }
+    }
+
+    fun fadeOutAndStop() {
+        handler?.post {
+            if (runningVariant <= 0) return@post
+            if (musicFadeTick != null || musicYielded) return@post
+            musicYielded = true
+            HookRuntime.log("$TAG MC 全屏封面 → ${MUSIC_FADE_MS}ms 淡掉锁屏份（桌面份保留 1.0）")
+            syncSceneVisibility()
+            fadeBothTo(0f, 1f)
+        }
+    }
+
+    fun resumeFromMusic() {
+        handler?.post {
+            if (runningVariant <= 0) return@post
+            cancelMusicFade()
+            if (!musicYielded && currentLockAlpha >= 0.999f) return@post
+            musicYielded = false
+            HookRuntime.log("$TAG MC 封面已撤 → 锁屏份 ${MUSIC_FADE_MS}ms 淡回 1.0（scene=$sceneMode）")
+            syncSceneVisibility()
+            dirty = true
+            drawMounts(both = true)
+            runCatching { SpatialForegroundHider.refresh() }
+            fadeBothTo(1f, 1f)
+            scheduleFrame()
+        }
+    }
+
+    private fun onMusicChanged() {
+        if (runningVariant <= 0) return
+        if (Coexist.musicCoverOn) {
+            if (musicFadeTick != null || musicYielded) return
+            musicYielded = true
+            HookRuntime.log("$TAG MC 全屏封面 → ${MUSIC_FADE_MS}ms 淡掉锁屏份（桌面份保留 1.0）")
+            syncSceneVisibility()
+            fadeBothTo(0f, 1f)
+        } else {
+            cancelMusicFade()
+            if (!musicYielded && currentLockAlpha >= 0.999f) return
+            musicYielded = false
+            HookRuntime.log("$TAG MC 封面已撤 → 锁屏份 ${MUSIC_FADE_MS}ms 淡回 1.0（scene=$sceneMode）")
+            syncSceneVisibility()
+            dirty = true
+            drawMounts(both = true)
+            runCatching { SpatialForegroundHider.refresh() }
+            fadeBothTo(1f, 1f)
+            scheduleFrame()
+        }
+    }
+
+    private fun cancelMusicFade() {
+        musicFadeTick?.let { handler?.removeCallbacks(it) }
+        musicFadeTick = null
+    }
+
+    private fun fadeBothTo(lockTo: Float, deskTo: Float, then: (() -> Unit)? = null) {
+        cancelMusicFade()
+        val lockFrom = currentLockAlpha
+        val deskFrom = currentDeskAlpha
+        if (abs(lockFrom - lockTo) < 0.001f && abs(deskFrom - deskTo) < 0.001f) {
+            then?.invoke()
+            return
+        }
+        val t0 = SystemClock.elapsedRealtime()
+        val r = object : Runnable {
+            override fun run() {
+                if (runningVariant <= 0) {
+                    musicFadeTick = null
+                    return
+                }
+                val p = ((SystemClock.elapsedRealtime() - t0).toFloat() / MUSIC_FADE_MS).coerceIn(0f, 1f)
+                applyAlphaBoth(
+                    lockFrom + (lockTo - lockFrom) * p,
+                    deskFrom + (deskTo - deskFrom) * p,
+                )
+                if (p < 1f) {
+                    handler?.postDelayed(this, 16L)
+                } else {
+                    musicFadeTick = null
+                    then?.invoke()
+                }
+            }
+        }
+        musicFadeTick = r
+        handler?.post(r)
+    }
+
+    private fun enterAodInternal(reason: String) {
+        aodActive = true
+        sceneMode = 0
+        unlockLatchUntil = 0L
+        enteredAodAtMs = SystemClock.elapsedRealtime()
+        syncSceneVisibility()
+        scene?.let { s ->
+            s.change(0, animate = true)
+            s.advance(System.nanoTime(), continuous = false)
+        }
+        applyAlphaBoth(1f, 1f)
+        dirty = true
+        drawMounts(both = true)
+        scheduleFrame()
+        HookRuntime.log("$TAG 进入 AOD（$reason）")
+    }
+
+    private fun transitionTo(next: Int, animate: Boolean, reason: String) {
+        if (next == 0) {
+            enterAodInternal(reason)
+            return
+        }
+        aodActive = false
+        enteredAodAtMs = 0L
+        val changed = next != sceneMode
+        sceneMode = next
+        unlockLatchUntil = if (next == 2) SystemClock.elapsedRealtime() + UNLOCK_LATCH_MS else 0L
+        syncSceneVisibility()
+        scene?.let { s ->
+            s.change(next, animate = animate)
+            s.advance(System.nanoTime(), continuousMode)
+        }
+        applyAlphaBoth(1f, 1f)
+        if (changed) {
+            dirty = true
+            drawMounts(both = true)
+            scheduleFrame()
+            HookRuntime.log("$TAG 切态 → $next（$reason）")
+        }
+    }
+
+    private fun computeAodExposure(): Pair<Float, Boolean> {
+        val target = aodBrightnessConfig
+        if (sceneMode != 0 || target <= 0.01f) return 1f to false
+        val elapsed = (SystemClock.elapsedRealtime() - enteredAodAtMs).coerceAtLeast(0L)
+        return if (target > 1.001f) {
+            if (elapsed < AOD_BOOST_DELAY_MS) {
+                1f to true
+            } else {
+                val t = ((elapsed - AOD_BOOST_DELAY_MS).toFloat() / AOD_RAMP_MS).coerceIn(0f, 1f)
+                (1f + (target - 1f) * t) to (t < 1f)
+            }
+        } else {
+            val t = (elapsed.toFloat() / AOD_RAMP_MS).coerceIn(0f, 1f)
+            (1f + (target - 1f) * t) to (t < 1f)
+        }
+    }
+
+    private fun shouldKeepDrawing(): Boolean {
+        val s = scene ?: return false
+        val effectiveContinuous = continuousMode && sceneMode != 0 && !aodActive && screenOn()
+        return s.active(effectiveContinuous) || computeAodExposure().second
+    }
+
+    // ───────────────────────────── 帧循环 ─────────────────────────────
+
+    private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
+        framePosted = false
+        try {
+            if (runningVariant <= 0) return@FrameCallback
+            val s = scene ?: return@FrameCallback
+            if (musicYielded && sceneMode != 2 && musicFadeTick == null) return@FrameCallback
+
+            val effectiveContinuous = continuousMode && sceneMode != 0 && !aodActive && screenOn()
+            s.advance(frameTimeNanos, effectiveContinuous)
+
+            val (exposure, expRamping) = computeAodExposure()
+            val transitioning = s.isTransitioning()
+            val active = s.active(effectiveContinuous) || expRamping
+            if (dirty || active) {
+                val drawBoth = sharedLeash ||
+                    sceneMode != 2 ||
+                    transitioning ||
+                    dirty ||
+                    !hasDedicatedDeskMount()
+                drawMounts(both = drawBoth, aodExposureFactor = exposure)
+                dirty = false
+            }
+            if (active) {
+                scheduleFrame()
+            }
+        } catch (t: Throwable) {
+            HookRuntime.log("$TAG 帧循环异常：${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    private fun scheduleFrame() {
+        if (framePosted || runningVariant <= 0) return
+        val c = choreographer ?: return
+        framePosted = true
+        c.postFrameCallback(frameCallback)
+    }
+
+    private fun hasDedicatedDeskMount(): Boolean = !sharedLeash && mounts.any { !it.locked }
+
+    private fun drawMounts(
+        both: Boolean,
+        aodExposureFactor: Float = computeAodExposure().first,
+    ) {
+        val d = display ?: return
+        val c = context ?: return
+        val s = scene ?: return
+        val targets = if (musicYielded && sceneMode == 2 && hasDedicatedDeskMount()) {
+            mounts.filter { !it.locked }
+        } else if (both || sharedLeash || mounts.size <= 1) {
+            mounts
+        } else {
+            val wantLocked = sceneMode != 2
+            mounts.filter { it.locked == wantLocked }.ifEmpty { mounts }
+        }
+        val applyExposure = aodExposureFactor > 0.01f && abs(aodExposureFactor - 1f) >= 0.001f
+        for (mount in targets) {
+            val es = mount.eglSurface ?: continue
+            if (!EGL14.eglMakeCurrent(d, es, es, c)) {
+                swapErr++
+                continue
+            }
+            s.render()
+            if (applyExposure) {
+                aodExposure.apply(aodExposureFactor, screenW, screenH)
+            }
+            if (EGL14.eglSwapBuffers(d, es)) {
+                swapCount++
+            } else {
+                swapErr++
+            }
+        }
+    }
+
+    // ───────────────────────────── 亮灭屏监听 ─────────────────────────────
+
+    private fun watchScreen(ctx: Context) {
+        unregisterScreen()
+        val rx = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                handler?.post {
+                    if (runningVariant <= 0) return@post
+                    when (action) {
+                        Intent.ACTION_SCREEN_OFF -> {
+                            cancelMountRetry()
+                            unlockLatchUntil = 0L
+                            if (!aodActive && sceneMode != 0) {
+                                enterAodInternal("ACTION_SCREEN_OFF")
+                            } else {
+                                syncSceneVisibility()
+                            }
+                        }
+                        Intent.ACTION_SCREEN_ON -> {
+                            checkLeashFresh("亮屏")
+                            syncSceneVisibility()
+                            if (shouldKeepDrawing()) scheduleFrame()
+                        }
+                        Intent.ACTION_USER_PRESENT -> {
+                            checkLeashFresh("USER_PRESENT")
+                            if (sceneMode != 2) {
+                                transitionTo(2, animate = true, reason = "USER_PRESENT")
+                            } else {
+                                unlockLatchUntil = SystemClock.elapsedRealtime() + UNLOCK_LATCH_MS
+                                syncSceneVisibility()
+                                if (shouldKeepDrawing()) scheduleFrame()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            ctx.registerReceiver(rx, filter, Context.RECEIVER_EXPORTED)
+            screenReceiver = rx
+        }
+    }
+
+    private fun unregisterScreen() {
+        val rx = screenReceiver ?: return
+        screenReceiver = null
+        runCatching { appCtx?.unregisterReceiver(rx) }
+    }
+
+    private fun screenOn(): Boolean = runCatching {
+        val ctx = appCtx ?: return@runCatching true
+        (ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: true
+    }.getOrDefault(true)
+
+    private fun readShowingDesktop(ctx: Context): Boolean = runCatching {
+        val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+        km != null && !km.isKeyguardLocked
+    }.getOrDefault(false)
+
+    // ───────────────────────────── Leash 可取消重试挂载 ─────────────────────────────
+
+    private fun cancelMountRetry() {
+        mountGeneration++
+        mountRetryTask?.let { handler?.removeCallbacks(it) }
+        mountRetryTask = null
+    }
+
+    private fun attachOrScheduleRetry(initial: Boolean, startedAt: Long?) {
+        cancelMountRetry()
+        val gen = mountGeneration
+        tryAttachStep(gen, attempt = 0, initial = initial, startedAt = startedAt)
+    }
+
+    private fun tryAttachStep(gen: Int, attempt: Int, initial: Boolean, startedAt: Long?) {
+        if (gen != mountGeneration || runningVariant <= 0) return
+        try {
+            attachToLeash()
+            if (attempt > 0) HookRuntime.log("$TAG 挂载重试成功（第 ${attempt + 1} 次）")
+            onAttachedReady(startedAt)
+        } catch (e: IllegalStateException) {
+            val nextAttempt = attempt + 1
+            if (nextAttempt >= MAX_MOUNT_RETRIES) {
+                HookRuntime.log("$TAG 挂载重试耗尽（$MAX_MOUNT_RETRIES 次）：${e.message}")
+                if (initial) stopInternal("挂载重试耗尽")
+                return
+            }
+            if (nextAttempt == 1 || nextAttempt % 4 == 0) {
+                HookRuntime.log("$TAG 壁纸层未就绪（$nextAttempt/$MAX_MOUNT_RETRIES），250ms 后重试：${e.message}")
+            }
+            val h = handler ?: return
+            val task = Runnable {
+                mountRetryTask = null
+                tryAttachStep(gen, nextAttempt, initial, startedAt)
+            }
+            mountRetryTask = task
+            h.postDelayed(task, MOUNT_RETRY_DELAY_MS)
+        } catch (t: Throwable) {
+            HookRuntime.log("$TAG 挂载异常：${t.javaClass.simpleName}: ${t.message}")
+            if (initial) stopInternal("挂载异常")
+        }
+    }
+
+    private fun attachToLeash() {
+        val wmgClass = Class.forName("android.view.WindowManagerGlobal", false, javaClass.classLoader)
+        val inst = wmgClass.getMethod("getInstance").invoke(null)
+        val gw = wmgClass.getMethod(
+            "getWallpaperByShowWhenLocked",
+            Int::class.javaPrimitiveType,
+            Boolean::class.javaPrimitiveType,
+        )
+        val txClass = Class.forName("android.view.SurfaceControl\$Transaction", false, javaClass.classLoader)
+        val tx = txClass.getConstructor().newInstance()
+        val reparent = txClass.getMethod(
+            "reparent", android.view.SurfaceControl::class.java, android.view.SurfaceControl::class.java,
+        )
+        val show = txClass.getMethod("show", android.view.SurfaceControl::class.java)
+
+        fun leashOf(locked: Boolean): Any? {
+            val token = runCatching { gw.invoke(inst, 0, locked) }.getOrNull() ?: return null
+            return runCatching { token.javaClass.getMethod("getLeash").invoke(token) }.getOrNull()
+        }
+
+        val lockLeash = leashOf(true)
+        val deskLeash = leashOf(false)
+        sharedLeash = deskLeash == null && lockLeash != null
+
+        val kept = ArrayList<Mount>(mounts.size)
+        for (m in mounts) {
+            if (sharedLeash && !m.locked) continue
+            val leash = (if (m.locked) lockLeash else deskLeash) ?: lockLeash ?: continue
+            runCatching {
+                reparent.invoke(tx, m.sc, leash)
+                show.invoke(tx, m.sc)
+                kept.add(m)
+            }.onFailure {
+                HookRuntime.log("$TAG 挂载失败（locked=${m.locked}）：${it.message}")
+            }
+        }
+        runCatching { txClass.getMethod("apply").invoke(tx) }
+
+        if (kept.size != mounts.size && kept.isNotEmpty()) {
+            val drop = mounts.filter { it !in kept }
+            destroyDroppedMounts(drop)
+            mounts.clear()
+            mounts.addAll(kept)
+        }
+        check(kept.isNotEmpty()) { "全部目标挂载失败" }
+        attachedLeashSig = (lockLeash ?: deskLeash)?.toString()?.substringBefore("/@")
+    }
+
+    private fun removeSurfaceControl(sc: android.view.SurfaceControl) {
+        runCatching {
+            val txClass = Class.forName("android.view.SurfaceControl\$Transaction", false, javaClass.classLoader)
+            val tx = txClass.getConstructor().newInstance()
+            txClass.getMethod("remove", android.view.SurfaceControl::class.java).invoke(tx, sc)
+            txClass.getMethod("apply").invoke(tx)
+        }
+    }
+
+    private fun destroyDroppedMounts(drop: List<Mount>) {
+        runCatching {
+            val txClass = Class.forName("android.view.SurfaceControl\$Transaction", false, javaClass.classLoader)
+            val tx = txClass.getConstructor().newInstance()
+            val remove = txClass.getMethod("remove", android.view.SurfaceControl::class.java)
+            for (m in drop) {
+                runCatching { remove.invoke(tx, m.sc) }
+                runCatching { m.surface.release() }
+                display?.let { d ->
+                    m.eglSurface?.let { es -> runCatching { EGL14.eglDestroySurface(d, es) } }
+                }
+                m.eglSurface = null
+            }
+            txClass.getMethod("apply").invoke(tx)
+        }
+    }
+
+    private fun probeLeashSig(): String? = runCatching {
+        val wmg = Class.forName("android.view.WindowManagerGlobal", false, javaClass.classLoader)
+        val inst = wmg.getMethod("getInstance").invoke(null)
+        val gw = wmg.getMethod(
+            "getWallpaperByShowWhenLocked",
+            Int::class.javaPrimitiveType,
+            Boolean::class.javaPrimitiveType,
+        )
+        val token = gw.invoke(inst, 0, true) ?: gw.invoke(inst, 0, false) ?: return null
+        token.javaClass.getMethod("getLeash").invoke(token)?.toString()?.substringBefore("/@")
+    }.getOrNull()
+
+    private fun checkLeashFresh(reason: String) {
+        if (runningVariant <= 0) return
+        val sig = probeLeashSig() ?: return
+        val old = attachedLeashSig
+        if (old == null) {
+            attachedLeashSig = sig
+            return
+        }
+        if (sig == old) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastRemountAt < REMOUNT_DEBOUNCE_MS) return
+        lastRemountAt = now
+        HookRuntime.log("$TAG 壁纸层已变化（$reason）→ 异步重新挂载")
+        attachOrScheduleRetry(initial = false, startedAt = null)
+    }
+
+    private fun applyInitialAlpha() {
+        currentLockAlpha = 1f
+        currentDeskAlpha = 1f
+        applyAlphaBoth(1f, 1f)
+    }
+
+    private fun effectiveAlpha(a: Float, lockGroup: Boolean): Float {
+        val clamped = a.coerceIn(0f, 1f)
+        if (!lockGroup || !musicYielded) return clamped
+        return min(clamped, currentLockAlpha)
+    }
+
+    private fun applyAlphaBoth(lockAlpha: Float, deskAlpha: Float) {
+        val la = effectiveAlpha(lockAlpha, lockGroup = true)
+        val da = effectiveAlpha(deskAlpha, lockGroup = false)
+        currentLockAlpha = la
+        currentDeskAlpha = da
+        if (mounts.isEmpty()) return
+        runCatching {
+            val txClass = Class.forName("android.view.SurfaceControl\$Transaction", false, javaClass.classLoader)
+            val tx = txClass.getConstructor().newInstance()
+            val setAlpha = txClass.getMethod(
+                "setAlpha", android.view.SurfaceControl::class.java, Float::class.javaPrimitiveType,
+            )
+            for (m in mounts) {
+                val a = if (m.locked) la else da
+                runCatching { setAlpha.invoke(tx, m.sc, a) }
+            }
+            txClass.getMethod("apply").invoke(tx)
+        }
+    }
+
+    private fun openModuleAssets(ctx: Context): AssetManager? = runCatching {
+        val apk = ctx.packageManager.getApplicationInfo(MODULE_PACKAGE, 0).sourceDir
+        val am = AssetManager::class.java.getDeclaredConstructor().newInstance()
+        val add = AssetManager::class.java.getDeclaredMethod("addAssetPath", String::class.java)
+        add.isAccessible = true
+        val cookie = add.invoke(am, apk) as Int
+        if (cookie != 0) am else null
+    }.onFailure {
+        HookRuntime.log("$TAG 模块 assets 挂载失败：${it.message}")
+    }.getOrNull()
+
+    // ───────────────────────────── 严格资源回收 ─────────────────────────────
+
+    private fun stopInternal(reason: String) {
+        val had = runningVariant > 0
+        runningVariant = 0
+        aodActive = false
+        musicYielded = false
+        aodBrightnessConfig = 0f
+        enteredAodAtMs = 0L
+        currentLockAlpha = 1f
+        currentDeskAlpha = 1f
+        unlockLatchUntil = 0L
+        attachedLeashSig = null
+        framePosted = false
+        choreographer?.removeFrameCallback(frameCallback)
+        cancelMusicFade()
+        cancelMountRetry()
+        unregisterScreen()
+        runCatching { AliveDynamicFlag.pushRendering(false) }
+
+        val d = display
+        val c = context
+        val s = scene
+        scene = null
+        runCatching {
+            val es = mounts.firstOrNull()?.eglSurface
+            if (d != null && c != null && es != null) {
+                EGL14.eglMakeCurrent(d, es, es, c)
+            }
+            aodExposure.close()
+            s?.close()
+        }.onFailure {
+            HookRuntime.log("$TAG 释放 GL / MediaCodec 场景异常：${it.message}")
+        }
+
+        runCatching {
+            if (d != null) {
+                EGL14.eglMakeCurrent(d, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            }
+        }
+
+        if (mounts.isNotEmpty()) {
+            destroyDroppedMounts(mounts.toList())
+            mounts.clear()
+        }
+
+        runCatching {
+            if (d != null) {
+                if (c != null) EGL14.eglDestroyContext(d, c)
+                EGL14.eglTerminate(d)
+            }
+        }
+        display = null
+        context = null
+        eglConfig = null
+        sharedLeash = false
+
+        if (had) {
+            HookRuntime.log("$TAG 渲染器已停止（$reason，累计提交 $swapCount 帧 / 错误 $swapErr）")
+        }
+    }
+}

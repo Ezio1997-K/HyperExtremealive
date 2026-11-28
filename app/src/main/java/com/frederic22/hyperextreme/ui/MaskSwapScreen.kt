@@ -153,7 +153,7 @@ private const val BottomFadeAlpha = 0.85f
  * 见 [FunctionHome] / [MaskReplaceDetail] / [SystemUiDetail]。
  */
 internal enum class DetailPage {
-    MaskReplace, ParallaxBg, SpatialWallpaper, RasterWallpaper, AliveWallpaper, InfinityWallpaper, SystemUi,
+    MaskReplace, ParallaxBg, SpatialWallpaper, RasterWallpaper, AliveWallpaper, AliveDynamicWallpaper, InfinityWallpaper, SystemUi,
 
     /** 第三方许可证列表（2026-11-24：从关于页拆出来的二级页，每条许可一个 Card）。 */
     Licenses,

@@ -212,6 +212,12 @@ internal object HomeCover {
                     AliveStore.list(ctx).firstOrNull { it.id == id }?.coverFile
                 }
 
+                WallpaperChain.ALIVE_DYNAMIC -> {
+                    val v = prefs.adynActiveVariant
+                    if (v <= 0) return@runCatching null
+                    AliveDynamicStyleSpec.coverFile(ctx, v)
+                }
+
                 WallpaperChain.INFINITY -> {
                     val v = prefs.infinityActiveVariant
                     if (v <= 0) return@runCatching null

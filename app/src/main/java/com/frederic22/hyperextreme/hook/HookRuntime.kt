@@ -137,6 +137,10 @@ internal object HookRuntime {
         val infinityActive: Boolean,
         /** 「Infinity 壁纸基准」壁纸判据（空 = 尚未记录，检测时惰性补记）。 */
         val infinityWallpaperFp: String,
+        /** 「Alive 动态壁纸」是否生效中（供换壁纸检测用）。 */
+        val adynActive: Boolean,
+        /** 「Alive 动态壁纸基准」壁纸判据（空 = 尚未记录，检测时惰性补记）。 */
+        val adynWallpaperFp: String,
     ) {
         /** 该角色在模块里设置了图片 —— 没有开关，设了就是生效。 */
         fun has(role: MaskRole): Boolean = role.id in present
@@ -267,6 +271,8 @@ internal object HookRuntime {
                 aliveWallpaperFp = data.getString(MaskProvider.KEY_ALIVE_FP).orEmpty(),
                 infinityActive = data.getBoolean(MaskProvider.KEY_INFINITY_ACTIVE, false),
                 infinityWallpaperFp = data.getString(MaskProvider.KEY_INFINITY_FP).orEmpty(),
+                adynActive = data.getBoolean(MaskProvider.KEY_ADYN_ACTIVE, false),
+                adynWallpaperFp = data.getString(MaskProvider.KEY_ADYN_FP).orEmpty(),
             )
         }
 
@@ -512,7 +518,8 @@ internal object HookRuntime {
         val rasterWatch = rasterWatchOf(config)
         val aliveWatch = aliveWatchOf(config)
         val infinityWatch = infinityWatchOf(config)
-        if (!replaceWatch && !parallaxWatch && !spatialWatch && !rasterWatch && !aliveWatch && !infinityWatch) return
+        val adynWatch = adynWatchOf(config)
+        if (!replaceWatch && !parallaxWatch && !spatialWatch && !rasterWatch && !aliveWatch && !infinityWatch && !adynWatch) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastVersionAt < VERSION_CHECK_INTERVAL_MS) return
         lastVersionAt = now
@@ -525,6 +532,7 @@ internal object HookRuntime {
         if (rasterWatch) checkRasterBranch(context, config, version)
         if (aliveWatch) checkAliveBranch(context, config, version)
         if (infinityWatch) checkInfinityBranch(context, config, version)
+        if (adynWatch) checkAdynBranch(context, config, version)
     }
 
     /**
@@ -542,7 +550,8 @@ internal object HookRuntime {
         val rasterWatch = rasterWatchOf(config)
         val aliveWatch = aliveWatchOf(config)
         val infinityWatch = infinityWatchOf(config)
-        if (!replaceWatch && !parallaxWatch && !spatialWatch && !rasterWatch && !aliveWatch && !infinityWatch) return
+        val adynWatch = adynWatchOf(config)
+        if (!replaceWatch && !parallaxWatch && !spatialWatch && !rasterWatch && !aliveWatch && !infinityWatch && !adynWatch) return
 
         val version = runCatching { WallpaperVersion.computeFrom(context, templateInfo) }.getOrNull() ?: return
         if (!version.usable) return
@@ -552,6 +561,7 @@ internal object HookRuntime {
         if (rasterWatch) checkRasterBranch(context, config, version)
         if (aliveWatch) checkAliveBranch(context, config, version)
         if (infinityWatch) checkInfinityBranch(context, config, version)
+        if (adynWatch) checkAdynBranch(context, config, version)
     }
 
     /** 替换链的守护条件：保护期内 + 基准指纹可用（空 / weak 都不自动解除）。 */
@@ -580,6 +590,9 @@ internal object HookRuntime {
 
     /** Infinity 壁纸的守护条件：只看是否生效中（与 Alive 同构）。 */
     private fun infinityWatchOf(config: HookConfig): Boolean = config.infinityActive
+
+    /** Alive 动态壁纸的守护条件：只看是否生效中（与 Alive / Infinity 同构）。 */
+    private fun adynWatchOf(config: HookConfig): Boolean = config.adynActive
 
     /**
      * 光栅壁纸的守护条件：**只看是否生效中**（2026-11-05，与空间完全同构）。
@@ -827,6 +840,53 @@ internal object HookRuntime {
             lastVersionAt = 0L
             lastReportAt = SystemClock.elapsedRealtime()
         }.onFailure { error -> log("自动关闭 Infinity 壁纸失败：$error") }
+    }
+
+    /** Alive 动态壁纸：壁纸判据变化 → 无条件自动关闭（与 Alive / Infinity 同构）。 */
+    private fun checkAdynBranch(context: Context, config: HookConfig, version: WallpaperVersion.Version) {
+        val base = config.adynWallpaperFp
+        if (base.isEmpty() || base == MaskPrefs.FINGERPRINT_WEAK) {
+            log("Alive动态壁纸基准：首次记录（${version.detail}）")
+            updateAdynFingerprint(context, version)
+            return
+        }
+        if (version.value == base) return
+        if (WallpaperVersion.kindOf(version.value) != WallpaperVersion.kindOf(base)) {
+            log("Alive动态壁纸基准：判据升级（${version.detail}），只更新基准不关闭")
+            updateAdynFingerprint(context, version)
+            return
+        }
+        log("Alive动态壁纸：壁纸已变化（${version.detail}），自动关闭")
+        adynAutoOffFromWallpaper(context, version.detail)
+    }
+
+    private fun updateAdynFingerprint(context: Context, version: WallpaperVersion.Version) {
+        runCatching {
+            val extras = Bundle().apply {
+                putString(MaskProvider.KEY_ADYN_FP, version.value)
+            }
+            context.contentResolver.call(
+                MaskProvider.configUri(),
+                MaskProvider.METHOD_ADYN_FP,
+                null,
+                extras,
+            )
+        }.onFailure { error -> log("更新 Alive 动态壁纸基准失败：$error") }
+    }
+
+    private fun adynAutoOffFromWallpaper(context: Context, detail: String) {
+        runCatching {
+            context.contentResolver.call(
+                MaskProvider.configUri(),
+                MaskProvider.METHOD_ADYN_AUTO_OFF,
+                detail,
+                null,
+            )
+            configAt = 0L
+            configValue = null
+            lastVersionAt = 0L
+            lastReportAt = SystemClock.elapsedRealtime()
+        }.onFailure { error -> log("自动关闭 Alive 动态壁纸失败：$error") }
     }
 
     /** 更新「光栅壁纸基准」指纹（惰性补记 / 判据升级时用；不碰开关与指令号）。 */

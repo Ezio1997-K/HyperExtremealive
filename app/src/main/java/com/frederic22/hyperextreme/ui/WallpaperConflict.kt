@@ -2,6 +2,7 @@ package com.frederic22.hyperextreme.ui
 
 import android.content.Context
 import com.frederic22.hyperextreme.data.AliveControl
+import com.frederic22.hyperextreme.data.AliveDynamicControl
 import com.frederic22.hyperextreme.data.InfinityControl
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.RasterControl
@@ -24,6 +25,7 @@ internal enum class WallpaperChain {
     SPATIAL,
     RASTER,
     ALIVE,
+    ALIVE_DYNAMIC,
     INFINITY,
 }
 
@@ -45,6 +47,7 @@ internal data class RunningWallpaper(
             WallpaperChain.SPATIAL -> "空间壁纸"
             WallpaperChain.RASTER -> "光栅壁纸"
             WallpaperChain.ALIVE -> "Alive壁纸"
+            WallpaperChain.ALIVE_DYNAMIC -> "Alive动态壁纸"
             WallpaperChain.INFINITY -> "Infinity壁纸"
         }
 }
@@ -109,6 +112,10 @@ internal object WallpaperConflict {
         // Alive 只有 HOOK 一条链（要 AOD 动画，系统壁纸服务那条路做不了）。
         if (prefs.aliveActiveId.isNotEmpty()) {
             out.add(RunningWallpaper(WallpaperChain.ALIVE, WallpaperMode.HOOK))
+        }
+        // Alive 动态壁纸只有 HOOK 一条链（独立 SystemUI GLES30 / MediaCodec 渲染器）。
+        if (prefs.adynActiveVariant > 0) {
+            out.add(RunningWallpaper(WallpaperChain.ALIVE_DYNAMIC, WallpaperMode.HOOK))
         }
         // Infinity 只有 HOOK 一条链（独立 SystemUI GLES30 渲染器）。
         if (prefs.infinityActiveVariant > 0) {
@@ -184,6 +191,7 @@ internal object WallpaperConflict {
                 RasterControl.disable(ctx, null)
             }
             WallpaperChain.ALIVE -> AliveControl.disable(ctx, null)
+            WallpaperChain.ALIVE_DYNAMIC -> AliveDynamicControl.disable(ctx, null)
             WallpaperChain.INFINITY -> InfinityControl.disable(ctx, null)
         }
     }
@@ -195,6 +203,7 @@ internal object WallpaperConflict {
             WallpaperChain.SPATIAL -> "空间壁纸"
             WallpaperChain.RASTER -> "光栅壁纸"
             WallpaperChain.ALIVE -> "Alive壁纸"
+            WallpaperChain.ALIVE_DYNAMIC -> "Alive动态壁纸"
             WallpaperChain.INFINITY -> "Infinity壁纸"
         }
         return "当前${other.label}已生效，应用${selfLabel}需先关闭"

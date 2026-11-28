@@ -4,6 +4,8 @@ import android.app.Application
 import android.database.ContentObserver
 import android.os.SystemClock
 import com.frederic22.hyperextreme.data.AliveControl
+import com.frederic22.hyperextreme.data.AliveDynamicControl
+import com.frederic22.hyperextreme.data.AliveDynamicFlag
 import com.frederic22.hyperextreme.data.AliveFlag
 import com.frederic22.hyperextreme.data.AodState
 import com.frederic22.hyperextreme.data.InfinityControl
@@ -133,6 +135,9 @@ class App : Application() {
             if (prefs.infinityActiveVariant > 0 && !AodState.enabled(this)) {
                 runCatching { InfinityControl.disable(this, null) }
             }
+            if (prefs.adynActiveVariant > 0 && !AodState.enabled(this)) {
+                runCatching { AliveDynamicControl.disable(this, null) }
+            }
             val aliveId = prefs.aliveActiveId
             val aliveItem = aliveId.takeIf { it.isNotEmpty() }
                 ?.let { com.frederic22.hyperextreme.data.AliveStore.load(File(filesDir, "alive/$it")) }
@@ -155,8 +160,17 @@ class App : Application() {
                 gyro = prefs.infinityGyro,
                 aodBrightness = prefs.effectiveInfinityAodBrightness,
             )
+            val adynVariant = prefs.adynActiveVariant
+            AliveDynamicFlag.push(
+                active = adynVariant > 0,
+                variant = adynVariant,
+                dark = prefs.adynDark,
+                keepLock = prefs.adynKeepLock,
+                continuous = prefs.adynContinuous,
+                aodBrightness = prefs.effectiveAdynAodBrightness,
+            )
             // AOD 在「运行中被关掉」：App 进程活着时这里能立刻响应；
-            // 进程不在时由 SystemUI 侧的 ALIVE / INFINITY 轮询兜底（先停渲染，下次进 App 由上面的自检收敛）。
+            // 进程不在时由 SystemUI 侧的 ALIVE / INFINITY / ALIVE_DYNAMIC 轮询兜底（先停渲染，下次进 App 由上面的自检收敛）。
             aodObserver = AodState.observe(this) { on ->
                 if (!on) {
                     runCatching {
@@ -165,6 +179,9 @@ class App : Application() {
                         }
                         if (MaskPrefs(this).infinityActiveVariant > 0) {
                             InfinityControl.disable(this, "息屏显示已关闭，Infinity壁纸已自动关闭")
+                        }
+                        if (MaskPrefs(this).adynActiveVariant > 0) {
+                            AliveDynamicControl.disable(this, "息屏显示已关闭，Alive动态壁纸已自动关闭")
                         }
                     }
                 }

@@ -293,6 +293,7 @@ internal fun MaskDetailScreen(page: DetailPage, onClose: () -> Unit) {
                     DetailPage.SpatialWallpaper -> "空间壁纸"
                     DetailPage.RasterWallpaper -> "光栅壁纸"
                     DetailPage.AliveWallpaper -> "Alive壁纸"
+                    DetailPage.AliveDynamicWallpaper -> "Alive动态壁纸"
                     DetailPage.InfinityWallpaper -> "Infinity壁纸"
                     DetailPage.SystemUi -> "系统界面"
                     DetailPage.Licenses -> "第三方许可证"
@@ -369,6 +370,7 @@ internal fun MaskDetailScreen(page: DetailPage, onClose: () -> Unit) {
                     DetailPage.RasterWallpaper -> RasterWallpaperDetail(state)
                     // 「Alive壁纸」（2026-11-07）：照片透镜「启航」，三态（AOD / 锁屏 / 桌面）。
                     DetailPage.AliveWallpaper -> AliveWallpaperDetail(state)
+                    DetailPage.AliveDynamicWallpaper -> AliveDynamicWallpaperDetail(state)
                     DetailPage.InfinityWallpaper -> InfinityWallpaperDetail(state)
                     DetailPage.SystemUi -> SystemUiDetail(state)
                     DetailPage.Licenses -> LicensesDetail()

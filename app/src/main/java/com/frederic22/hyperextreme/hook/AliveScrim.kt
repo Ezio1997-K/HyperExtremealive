@@ -58,6 +58,7 @@ internal object AliveScrim {
                             runCatching { Coexist.noteScrim(st) }
                             runCatching { AliveRenderer.onScrimState(st) }
                             runCatching { com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.onScrimState(st) }
+                            runCatching { com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.onScrimState(st) }
                         }
                         return r
                     }

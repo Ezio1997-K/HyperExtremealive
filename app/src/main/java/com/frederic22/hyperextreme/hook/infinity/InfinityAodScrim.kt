@@ -43,7 +43,10 @@ internal object InfinityAodScrim {
                 method.isAccessible = true
                 module.hook(method).intercept(object : XposedInterface.Hooker {
                     override fun intercept(chain: XposedInterface.Chain): Any? {
-                        if (!InfinityRenderer.isRunning() || !InfinityRenderer.hasCustomAodBrightness()) {
+                        val customOn = (InfinityRenderer.isRunning() && InfinityRenderer.hasCustomAodBrightness()) ||
+                            (com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.isRunning() &&
+                                com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.hasCustomAodBrightness())
+                        if (!customOn) {
                             return chain.proceed()
                         }
                         val args = chain.getArgs()

@@ -95,8 +95,8 @@ android {
     }
 
     androidResources {
-        // .rgbz 内部已是 zlib 压缩流，禁止 APK 二次 DEFLATE，消除 AssetManager 读资产时的双重解压开销
-        noCompress += "rgbz"
+        // .rgbz 内部已是 zlib 压缩流，.mp4 需要 AssetManager.openFd 零拷贝直喂 MediaExtractor
+        noCompress += listOf("rgbz", "mp4")
     }
 
     packaging {

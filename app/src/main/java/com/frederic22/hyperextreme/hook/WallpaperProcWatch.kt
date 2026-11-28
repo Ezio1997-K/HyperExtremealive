@@ -1,6 +1,7 @@
 package com.frederic22.hyperextreme.hook
 
 import android.os.SystemClock
+import com.frederic22.hyperextreme.data.AliveDynamicFlag
 import com.frederic22.hyperextreme.data.AliveFlag
 import com.frederic22.hyperextreme.data.InfinityFlag
 import com.frederic22.hyperextreme.data.MaskProvider
@@ -121,6 +122,7 @@ internal object WallpaperProcWatch {
         if (HookRuntime.systemProperty(SpatialFlag.PROP_ACTIVE).trim() == "1") add("空间")
         if (HookRuntime.systemProperty(RasterFlag.PROP_ACTIVE).trim() == "1") add("光栅")
         if (HookRuntime.systemProperty(AliveFlag.PROP_ACTIVE).trim() == "1") add("Alive")
+        if (HookRuntime.systemProperty(AliveDynamicFlag.PROP_ACTIVE).trim() == "1") add("Alive动态")
         if (HookRuntime.systemProperty(InfinityFlag.PROP_ACTIVE).trim() == "1") add("Infinity")
     }
 

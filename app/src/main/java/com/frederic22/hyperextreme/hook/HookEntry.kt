@@ -804,6 +804,139 @@ class HookEntry : XposedModule() {
                 }
             }
         }.apply { isDaemon = true }.start()
+        // 「Alive 动态壁纸」独立渲染器开关轮询（与 Alive 照片 / Infinity / 空间 / 光栅完全隔离）。
+        Thread {
+            var lastVariant = 0
+            var lastDark = false
+            var lastKeepLock = false
+            var lastContinuous = true
+            var lastAodBrightness = 0f
+            var musicYielded = false
+            var lastStartAt = 0L
+            var aodOn = true
+            var aodOff = false
+            var tick = 0
+            HookRuntime.log(
+                "ALIVE_DYN 轮询已启动（监听属性 ${com.frederic22.hyperextreme.data.AliveDynamicFlag.PROP_ACTIVE}）",
+            )
+            while (true) {
+                try {
+                    synchronized(Coexist.tickLock) {
+                        runCatching { Coexist.tickLock.wait(250L) }
+                    }
+                    tick++
+                    if (tick % 8 == 1) {
+                        val c = HookRuntime.appContext()
+                        if (c != null) {
+                            aodOn = runCatching {
+                                android.provider.Settings.Secure.getInt(
+                                    c.contentResolver,
+                                    com.frederic22.hyperextreme.data.AodState.KEY_ENABLED,
+                                    0,
+                                ) == 1
+                            }.getOrDefault(true)
+                        }
+                    }
+                    val active = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.AliveDynamicFlag.PROP_ACTIVE,
+                    ).trim() == "1"
+                    val variant = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.AliveDynamicFlag.PROP_VARIANT,
+                    ).trim().toIntOrNull() ?: 0
+                    val dark = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.AliveDynamicFlag.PROP_DARK,
+                    ).trim() == "1"
+                    val keepLock = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.AliveDynamicFlag.PROP_KEEP_LOCK,
+                    ).trim() == "1"
+                    val continuous = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.AliveDynamicFlag.PROP_CONTINUOUS,
+                    ).trim() != "0"
+                    val aodBrightness = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.AliveDynamicFlag.PROP_AOD_BRIGHTNESS,
+                    ).trim().toFloatOrNull()?.takeIf { it.isFinite() && it > 0.01f } ?: 0f
+
+                    if (!active || !com.frederic22.hyperextreme.data.AliveDynamicStyleSpec.supports(variant)) {
+                        if (lastVariant > 0 ||
+                            com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.isRunning()
+                        ) {
+                            HookRuntime.log("ALIVE_DYN 开关=关或样式无效（active=$active variant=$variant）→ 停止渲染器")
+                            com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.stop()
+                            lastVariant = 0
+                            lastAodBrightness = 0f
+                            musicYielded = false
+                        }
+                        continue
+                    }
+
+                    if (!aodOn) {
+                        if (!aodOff) {
+                            aodOff = true
+                            if (lastVariant > 0) {
+                                HookRuntime.log("ALIVE_DYN 息屏显示已关闭 → 停止渲染器")
+                                com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.stop()
+                                lastVariant = 0
+                                lastAodBrightness = 0f
+                                musicYielded = false
+                            }
+                        }
+                    } else {
+                        if (aodOff) {
+                            aodOff = false
+                            HookRuntime.log("ALIVE_DYN 息屏显示已开启 → 按属性恢复")
+                        }
+                        if (Coexist.musicCoverOn) {
+                            if (!musicYielded) {
+                                musicYielded = true
+                                HookRuntime.log("ALIVE_DYN MC 全屏封面 → 淡掉锁屏份")
+                                com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.fadeOutAndStop()
+                            }
+                        } else {
+                            if (musicYielded) {
+                                musicYielded = false
+                                HookRuntime.log("ALIVE_DYN MC 封面已撤 → 锁屏份恢复")
+                                com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.resumeFromMusic()
+                            }
+                            if (lastVariant > 0 &&
+                                !com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.isRunning() &&
+                                System.currentTimeMillis() - lastStartAt > 3000L
+                            ) {
+                                HookRuntime.log("ALIVE_DYN 渲染器已不在运行 → 重置记录，重新拉起")
+                                lastVariant = 0
+                            }
+                            if (variant != lastVariant || dark != lastDark || keepLock != lastKeepLock) {
+                                val ctx = HookRuntime.appContext()
+                                if (ctx != null) {
+                                    HookRuntime.log(
+                                        "ALIVE_DYN 启动/重建：variant=$variant dark=$dark keepLock=$keepLock " +
+                                            "continuous=$continuous aodBright=${"%.2f".format(aodBrightness)}",
+                                    )
+                                    com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.start(
+                                        ctx, variant, dark, keepLock, continuous, aodBrightness,
+                                    )
+                                    lastVariant = variant
+                                    lastDark = dark
+                                    lastKeepLock = keepLock
+                                    lastContinuous = continuous
+                                    lastAodBrightness = aodBrightness
+                                    lastStartAt = System.currentTimeMillis()
+                                }
+                            } else if (continuous != lastContinuous ||
+                                kotlin.math.abs(aodBrightness - lastAodBrightness) > 0.005f
+                            ) {
+                                lastContinuous = continuous
+                                lastAodBrightness = aodBrightness
+                                com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.applyLiveOptions(
+                                    continuous, aodBrightness,
+                                )
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    HookRuntime.log("ALIVE_DYN 轮询异常：${t.javaClass.simpleName}: ${t.message}")
+                }
+            }
+        }.apply { isDaemon = true }.start()
         // 「视差效果覆盖桌面」第二步：桌面主体层（TYPE_WALLPAPER 窗口）。
         // 拿 Context 的时机不稳定（SystemUI 里 currentApplication 有时还没就绪），
         // 所以后台重试几次；ParallaxBg 每帧也会兜底再试一次。
