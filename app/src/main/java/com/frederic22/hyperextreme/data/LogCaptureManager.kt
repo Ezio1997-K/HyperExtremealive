@@ -86,6 +86,7 @@ object LogCaptureManager {
     private fun rawDir(ctx: Context): File = File(workRoot(ctx), "raw")
     private fun exportDir(ctx: Context): File = File(workRoot(ctx), "exports")
     private fun pidFile(ctx: Context): File = File(workRoot(ctx), "logcat.pid")
+    private fun errFile(ctx: Context): File = File(workRoot(ctx), "start.err")
     private fun logFile(ctx: Context): File = File(rawDir(ctx), "capture.log")
 
     /** 页面进入时恢复已有的录制态或最近导出包信息（不主动修改磁盘状态）。 */
@@ -128,33 +129,60 @@ object LogCaptureManager {
             val raw = rawDir(app)
             val log = logFile(app)
             val pid = pidFile(app)
+            val err = errFile(app)
+            runCatching {
+                root.mkdirs()
+                raw.mkdirs()
+            }
             val qRoot = shellQuote(root.absolutePath)
             val qRaw = shellQuote(raw.absolutePath)
             val qLog = shellQuote(log.absolutePath)
             val qPid = shellQuote(pid.absolutePath)
+            val qErr = shellQuote(err.absolutePath)
 
-            // 1. 先停掉任何可能残留的旧 logcat，清空旧临时日志，再以轮转上限（8MB × 4）异步启动
+            // 1. 先精确清理旧 logcat（禁止用 pkill -f 误杀 su -c 自身脚本），重建目录并脱离会话后台启动
             val startScript = buildString {
                 append("if [ -f ").append(qPid).append(" ]; then ")
                 append("OLD=$(cat ").append(qPid).append(" 2>/dev/null); ")
                 append("[ -n \"${'$'}OLD\" ] && kill \"${'$'}OLD\" 2>/dev/null || true; ")
                 append("fi; ")
-                append("pkill -f ").append(qLog).append(" 2>/dev/null || true; ")
-                append("rm -rf ").append(qRaw).append(" ").append(qPid).append(" && ")
+                append(buildKillStaleLogcatSnippet(qLog, "TERM"))
+                append("rm -rf ").append(qRaw).append(" ").append(qPid).append(" ").append(qErr).append(" && ")
                 append("mkdir -p ").append(qRoot).append(" ").append(qRaw).append(" && ")
                 append("chmod 0755 ").append(qRoot).append(" ").append(qRaw).append(" && ")
-                append("nohup logcat -v threadtime -b main,system,crash -r 8192 -n 3 -f ")
-                append(qLog)
-                append(" </dev/null >/dev/null 2>&1 & ")
-                append("PID=${'$'}!; ")
-                append("echo \"${'$'}PID\" > ").append(qPid).append(" && chmod 0644 ").append(qPid).append("; ")
+                append("if [ ! -d ").append(qRaw).append(" ] || [ ! -w ").append(qRaw).append(" ]; then ")
+                append("echo \"RAW_DIR_NOT_WRITABLE:\" ").append(qRaw).append("; exit 2; fi; ")
+                append("( if command -v setsid >/dev/null 2>&1; then ")
+                append("exec setsid sh -c 'echo ${'$'}${'$'} > \"${'$'}1\" && chmod 0644 \"${'$'}1\"; ")
+                append("exec logcat -v threadtime -b main,system,crash -r 8192 -n 3 -f \"${'$'}2\" </dev/null >/dev/null 2>\"${'$'}3\"' _ ")
+                append(qPid).append(" ").append(qLog).append(" ").append(qErr).append("; ")
+                append("else ")
+                append("echo ${'$'}${'$'} > ").append(qPid).append(" && chmod 0644 ").append(qPid).append("; ")
+                append("exec nohup logcat -v threadtime -b main,system,crash -r 8192 -n 3 -f ").append(qLog)
+                append(" </dev/null >/dev/null 2>").append(qErr).append("; ")
+                append("fi ) </dev/null >/dev/null 2>&1 & ")
+                append("i=0; while [ ${'$'}i -lt 10 ] && [ ! -s ").append(qPid).append(" ]; do sleep 0.05; i=${'$'}((i+1)); done; ")
+                append("PID=$(cat ").append(qPid).append(" 2>/dev/null); ")
                 append("sleep 0.25; ")
-                append("if kill -0 \"${'$'}PID\" 2>/dev/null; then echo STARTED:${'$'}PID; else echo FAILED_START; exit 1; fi")
+                append("if [ -n \"${'$'}PID\" ] && kill -0 \"${'$'}PID\" 2>/dev/null; then ")
+                append("echo \"STARTED:${'$'}PID\"; ")
+                append("else ")
+                append("ERR=$(cat ").append(qErr).append(" 2>/dev/null); ")
+                append("echo \"FAILED_START:pid=${'$'}PID err=${'$'}ERR\"; exit 1; fi")
             }
 
             val res = RootShell.run(startScript, timeoutSeconds = 15L)
             if (!res.ok || !res.output.contains("STARTED:")) {
-                val msg = "启动日志录制失败（请检查 Root 权限）：${res.output.trim().take(120)}"
+                val detail = res.output.trim().ifEmpty { "(无输出)" }.take(240)
+                val rootLikely = res.exitCode == -1 ||
+                    detail.contains("无法执行 su") ||
+                    detail.contains("Permission denied", ignoreCase = true) ||
+                    !RootShell.isAvailable()
+                val msg = if (rootLikely) {
+                    "启动日志录制失败（请检查 Root 权限，exit=${res.exitCode}）：$detail"
+                } else {
+                    "启动日志录制失败（exit=${res.exitCode}）：$detail"
+                }
                 updateState { it.copy(phase = Phase.IDLE, lastError = msg) }
                 notifyResult(onResult, false, msg)
                 return@execute
@@ -187,11 +215,13 @@ object LogCaptureManager {
             val raw = rawDir(app)
             val log = logFile(app)
             val pid = pidFile(app)
+            val err = errFile(app)
             val qRaw = shellQuote(raw.absolutePath)
             val qLog = shellQuote(log.absolutePath)
             val qPid = shellQuote(pid.absolutePath)
+            val qErr = shellQuote(err.absolutePath)
 
-            // 1. 可靠终止 logcat 子进程（TERM -> 等待 -> KILL + 按路径兜底），并将临时文件授权给本应用可读
+            // 1. 可靠终止 logcat 子进程（TERM -> 等待 -> KILL + 按 /proc 精准兜底，避免 pkill -f 误杀自身），并授权本应用可读
             val stopScript = buildString {
                 append("if [ -f ").append(qPid).append(" ]; then ")
                 append("P=$(cat ").append(qPid).append(" 2>/dev/null); ")
@@ -200,10 +230,10 @@ object LogCaptureManager {
                 append("i=0; while [ ${'$'}i -lt 10 ] && kill -0 \"${'$'}P\" 2>/dev/null; do sleep 0.1; i=${'$'}((i+1)); done; ")
                 append("kill -0 \"${'$'}P\" 2>/dev/null && kill -KILL \"${'$'}P\" 2>/dev/null || true; ")
                 append("fi; fi; ")
-                append("pkill -TERM -f ").append(qLog).append(" 2>/dev/null || true; ")
+                append(buildKillStaleLogcatSnippet(qLog, "TERM"))
                 append("sleep 0.15; ")
-                append("pkill -KILL -f ").append(qLog).append(" 2>/dev/null || true; ")
-                append("rm -f ").append(qPid).append("; ")
+                append(buildKillStaleLogcatSnippet(qLog, "KILL"))
+                append("rm -f ").append(qPid).append(" ").append(qErr).append("; ")
                 append("chmod -R 0644 ").append(qRaw).append("/* 2>/dev/null || true; ")
                 append("chmod 0755 ").append(qRaw).append(" 2>/dev/null || true")
             }
@@ -359,11 +389,29 @@ object LogCaptureManager {
         }
     }
 
+    /** 生成安全清理残留 logcat 的 shell 片段：只匹配 comm=logcat 且 cmdline 含目标日志路径，绝不误杀当前 su/sh 脚本。 */
+    private fun buildKillStaleLogcatSnippet(qLog: String, signal: String): String = buildString {
+        append("TARGET_LOG=").append(qLog).append("; ")
+        append("for p in /proc/[0-9]*; do ")
+        append("pid=${'$'}{p#/proc/}; ")
+        append("[ \"${'$'}pid\" = \"${'$'}${'$'}\" ] && continue; ")
+        append("[ \"${'$'}pid\" = \"${'$'}PPID\" ] && continue; ")
+        append("comm=$(cat \"${'$'}p/comm\" 2>/dev/null); ")
+        append("[ \"${'$'}comm\" = \"logcat\" ] || continue; ")
+        append("cmd=$(tr '\\0' ' ' < \"${'$'}p/cmdline\" 2>/dev/null); ")
+        append("case \"${'$'}cmd\" in *\"${'$'}TARGET_LOG\"*) kill -").append(signal)
+        append(" \"${'$'}pid\" 2>/dev/null || true ;; esac; ")
+        append("done; ")
+    }
+
     private fun readAlivePid(ctx: Context): Int? {
         val pf = pidFile(ctx)
         if (!pf.isFile) return null
         val pid = runCatching { pf.readText().trim().toIntOrNull() }.getOrNull() ?: return null
-        val chk = RootShell.run("kill -0 $pid 2>/dev/null && echo ALIVE", timeoutSeconds = 5L)
+        val chk = RootShell.run(
+            "kill -0 $pid 2>/dev/null && [ \"$(cat /proc/$pid/comm 2>/dev/null)\" = \"logcat\" ] && echo ALIVE",
+            timeoutSeconds = 5L,
+        )
         return if (chk.ok && chk.output.contains("ALIVE")) pid else null
     }
 

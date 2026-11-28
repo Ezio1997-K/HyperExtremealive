@@ -1,8 +1,10 @@
 package com.frederic22.hyperextreme.hook.alivedynamic
 
 import android.content.res.AssetManager
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.opengl.GLES30
+import android.opengl.GLUtils
 import android.opengl.Matrix
 import android.os.Handler
 import android.view.animation.Interpolator
@@ -35,6 +37,9 @@ internal interface AliveDynamicScene : AutoCloseable {
     fun isTransitioning(): Boolean
     fun setVisible(visible: Boolean) = Unit
     fun setContinuous(continuous: Boolean) = Unit
+    fun needsGyroscope(): Boolean = false
+    fun onGyroscope(vx: Float, vy: Float, vz: Float, timestamp: Long) = Unit
+    fun onGyroscopePause() = Unit
     fun render()
 
     companion object {
@@ -47,11 +52,13 @@ internal interface AliveDynamicScene : AutoCloseable {
             width: Int,
             height: Int,
             initialScene: Int,
-            glHandler: Handler,
-            invalidate: () -> Unit,
+            glHandler: Handler? = null,
+            invalidate: () -> Unit = {},
+            onGyroIdle: () -> Unit = {},
         ): AliveDynamicScene = when {
             variant in 1..199 -> CosmicScene(assets, variant, dark, width, height, initialScene, keepLock)
             variant in 201..299 -> BubbleScene(assets, variant, dark, width, height, initialScene, keepLock)
+            variant in 301..399 -> GradientScene(assets, variant, dark, width, height)
             variant in 401..499 -> FlymeVideoScene(
                 assets = assets,
                 variant = variant,
@@ -59,8 +66,19 @@ internal interface AliveDynamicScene : AutoCloseable {
                 width = width,
                 height = height,
                 continuous = continuous,
-                glHandler = glHandler,
+                glHandler = requireNotNull(glHandler) { "FlymeVideoScene requires glHandler" },
                 invalidate = invalidate,
+            )
+            variant in 501..599 -> StereoScene(
+                assets = assets,
+                variant = variant,
+                dark = dark,
+                width = width,
+                height = height,
+                initialScene = initialScene,
+                keepLock = keepLock,
+                glHandler = glHandler,
+                onGyroIdle = onGyroIdle,
             )
             else -> throw IOException("Unsupported Alive dynamic variant: $variant")
         }
@@ -215,7 +233,7 @@ internal fun finalizeDynamicOpaqueAlpha() {
     GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
 }
 
-// ───────────────────────────── Cosmic 星云球体（v4 定胜青等）─────────────────────────────
+// ───────────────────────────── Cosmic / Phoenix 星云与凤凰球体（1–19 / 101–105）─────────────────────────────
 
 private class CosmicScene(
     assets: AssetManager,
@@ -228,8 +246,24 @@ private class CosmicScene(
 ) : AliveDynamicScene {
 
     private companion object {
-        const val SIZE = 62
+        const val SIZE = 95
+        val NOISE_UNIFORMS = arrayOf(
+            "OffsetSpeedX", "OffsetSpeedY", "TwistScale", "OffsetScale",
+            "u_TwistSpeedX", "u_TwistSpeedY", "u_MaskScale",
+        )
+        val FLOW_UNIFORMS = arrayOf(
+            "u_base_color_flow", "u_stripe_color_flow_2",
+            "u_stripe_color_flow_1", "u_stripe_color_flow_3",
+        )
+        val FACTOR2_UNIFORMS = arrayOf(
+            "u_stripe_divergent1", "u_stripe_thickness1",
+            "u_highlight_thickness1", "u_highlight_strength1",
+            "u_positionTime", "u_normalTime",
+        )
     }
+
+    private val phoenix = variant in 101..105
+    private val viewportAspect = height.toFloat() / width.coerceAtLeast(1).toFloat()
 
     private val values = FloatArray(SIZE)
     private val states = Array(3) { FloatArray(SIZE) }
@@ -239,6 +273,10 @@ private class CosmicScene(
     private var scaleCurve: Interpolator = smooth
     private var bgCurve: Interpolator = smooth
     private var matCurve: Interpolator = smooth
+    private var cameraCurve: Interpolator = smooth
+    private var flowCurve: Interpolator = smooth
+    private var flowFactorsCurve: Interpolator = smooth
+    private var noiseCurve: Interpolator = smooth
 
     private var mode = 0
     private var posMs = 1000
@@ -246,6 +284,10 @@ private class CosmicScene(
     private var scaleDelay = 0
     private var bgMs = 1000
     private var matMs = 1000
+    private var cameraMs = 1000
+    private var flowMs = 1000
+    private var flowFactorsMs = 1000
+    private var noiseMs = 1000
     private var duration = 1000
     private var lastNanos = 0L
     private val transitionTime = AliveDynamicTransitionTime()
@@ -257,6 +299,7 @@ private class CosmicScene(
     private var background: AliveDynamicGl? = null
     private val buffers = IntArray(3)
     private val arrays = IntArray(2)
+    private val noiseTex = IntArray(1)
     private val projection = FloatArray(16)
     private val view = FloatArray(16)
     private val pv = FloatArray(16)
@@ -264,21 +307,21 @@ private class CosmicScene(
     private val bgMatrix = FloatArray(16)
     private val colorTmp = FloatArray(4)
     private var indexCount = 0
+    private var indexType = GLES30.GL_UNSIGNED_SHORT
 
     init {
         try {
             loadConfig(assets, variant, dark)
             mode = if (keepLock && initialScene == 2) 1 else initialScene.coerceIn(0, 2)
             System.arraycopy(states[mode], 0, values, 0, SIZE)
-            // AOD 圆球定位在锁屏时钟下方
-            states[0][0] = 0f
-            states[0][1] = 0.165f
-            if (mode == 0) {
-                values[0] = 0f
-                values[1] = 0.165f
-            }
+            // AOD 圆球定位在锁屏时钟下方（Phoenix 同步调整相机位置）
+            followAod(0f, 0.165f)
 
-            val sph = AliveDynamicGl(assets, "shader/cosmic/cosmic_vertex.glsl", "shader/cosmic/cosmic_frag.glsl")
+            val sph = if (phoenix) {
+                AliveDynamicGl(assets, "shader/phoenix/cosmicPhoenix_vertex.glsl", "shader/phoenix/cosmicPhoenix_frag.glsl")
+            } else {
+                AliveDynamicGl(assets, "shader/cosmic/cosmic_vertex.glsl", "shader/cosmic/cosmic_frag.glsl")
+            }
             sphere = sph
             val bg = AliveDynamicGl(
                 assets,
@@ -287,18 +330,25 @@ private class CosmicScene(
             )
             background = bg
 
-            val mesh = ByteBuffer.wrap(AliveDynamicGl.bytes(assets, "cosmic/sphere.bin"))
+            val mesh = ByteBuffer.wrap(AliveDynamicGl.bytes(assets, if (phoenix) "cosmic/phoenix.bin" else "cosmic/sphere.bin"))
                 .order(ByteOrder.LITTLE_ENDIAN)
             val vertices = mesh.int
             indexCount = mesh.int
-            if (vertices <= 0 || indexCount <= 0 || mesh.remaining() != vertices * 12 + indexCount * 2) {
-                throw IOException("Invalid Cosmic sphere mesh")
+            val stride = if (phoenix) 32 else 12
+            val indexBytes = if (phoenix) 4 else 2
+            indexType = if (phoenix) GLES30.GL_UNSIGNED_INT else GLES30.GL_UNSIGNED_SHORT
+            if (vertices <= 0 || indexCount <= 0 || mesh.remaining() != vertices * stride + indexCount * indexBytes) {
+                throw IOException("Invalid Cosmic/Phoenix mesh")
             }
-            val posBuf = ByteBuffer.allocateDirect(vertices * 12).order(ByteOrder.nativeOrder())
-            repeat(vertices * 3) { posBuf.putFloat(mesh.float) }
+            val posBuf = ByteBuffer.allocateDirect(vertices * stride).order(ByteOrder.nativeOrder())
+            repeat(vertices * (stride / 4)) { posBuf.putFloat(mesh.float) }
             posBuf.flip()
-            val idxBuf = ByteBuffer.allocateDirect(indexCount * 2).order(ByteOrder.nativeOrder())
-            repeat(indexCount) { idxBuf.putShort(mesh.short) }
+            val idxBuf = ByteBuffer.allocateDirect(indexCount * indexBytes).order(ByteOrder.nativeOrder())
+            if (phoenix) {
+                repeat(indexCount) { idxBuf.putInt(mesh.int) }
+            } else {
+                repeat(indexCount) { idxBuf.putShort(mesh.short) }
+            }
             idxBuf.flip()
 
             GLES30.glGenVertexArrays(2, arrays, 0)
@@ -307,7 +357,11 @@ private class CosmicScene(
             GLES30.glBindVertexArray(arrays[0])
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, buffers[0])
             GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, posBuf.remaining(), posBuf, GLES30.GL_STATIC_DRAW)
-            bindAttr(sph, "a_position", 3, 12, 0)
+            bindAttr(sph, "a_position", 3, stride, 0)
+            if (phoenix) {
+                bindAttr(sph, "a_normal", 3, stride, 12)
+                bindAttr(sph, "a_texCoord0", 2, stride, 24)
+            }
             GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, buffers[1])
             GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, idxBuf.remaining(), idxBuf, GLES30.GL_STATIC_DRAW)
 
@@ -327,9 +381,45 @@ private class CosmicScene(
             Matrix.setLookAtM(view, 0, height * 4f, 0f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)
             Matrix.multiplyMM(pv, 0, projection, 0, view, 0)
             Matrix.setIdentityM(bgMatrix, 0)
+
+            if (phoenix) {
+                GLES30.glGenTextures(1, noiseTex, 0)
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, noiseTex[0])
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
+                assets.open("${ADYN_ASSET_ROOT}shader/phoenix/Noise6.png").use { input ->
+                    val bmp = BitmapFactory.decodeStream(input) ?: throw IOException("Invalid Phoenix Noise6.png")
+                    try {
+                        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
+                    } finally {
+                        bmp.recycle()
+                    }
+                }
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+            }
         } catch (t: Throwable) {
             close()
             throw t
+        }
+    }
+
+    private fun followAod(x: Float, y: Float) {
+        states[0][0] = x
+        states[0][1] = y
+        if (phoenix) {
+            states[0][92] = -y * 1440f * viewportAspect * states[0][94]
+            states[0][93] = x * 1440f * states[0][94]
+            if (mode == 0 && !transitioning) {
+                values[92] = states[0][92]
+                values[93] = states[0][93]
+            }
+        }
+        if (mode == 0 && !transitioning) {
+            values[0] = x
+            values[1] = y
         }
     }
 
@@ -355,9 +445,17 @@ private class CosmicScene(
                     putColor(v, 30 + r * 8, g.getString("startColor"))
                     putColor(v, 34 + r * 8, g.getString("endColor"))
                 }
+                if (phoenix) {
+                    for (i in NOISE_UNIFORMS.indices) v[62 + i] = obj.getDouble(NOISE_UNIFORMS[i]).toFloat()
+                    for (i in FLOW_UNIFORMS.indices) putColor(v, 69 + i * 4, obj.getString(FLOW_UNIFORMS[i]))
+                    for (i in FACTOR2_UNIFORMS.indices) v[85 + i] = obj.getDouble(FACTOR2_UNIFORMS[i]).toFloat()
+                    val cam = obj.getJSONArray("cameraPos")
+                    for (i in 0 until 3) v[91 + i] = cam.getDouble(i).toFloat()
+                    v[94] = obj.getDouble("cameraZoom").toFloat()
+                }
             }
         } catch (e: JSONException) {
-            throw IOException("Invalid Cosmic config for v$variant", e)
+            throw IOException("Invalid Cosmic/Phoenix config for v$variant", e)
         }
     }
 
@@ -418,6 +516,40 @@ private class CosmicScene(
         }
         duration = max(1000, max(posMs, bgMs))
         transitioning = animate
+        if (phoenix) {
+            cameraMs = 1000; flowMs = 1000; flowFactorsMs = 1000; noiseMs = 1000
+            cameraCurve = smooth; flowCurve = smooth; flowFactorsCurve = smooth; noiseCurve = smooth
+            when {
+                next == 0 -> {
+                    cameraMs = if (prev == 2) 850 else 700
+                    flowMs = 700; noiseMs = if (prev == 2) 600 else 700; flowFactorsMs = 10
+                    cameraCurve = PathInterpolator(0.25f, 0.1f, if (prev == 2) 0.1f else 0.25f, 1f)
+                    flowCurve = PathInterpolator(0.25f, 0.1f, 0.25f, 1f)
+                    flowFactorsCurve = posCurve; noiseCurve = posCurve
+                }
+                prev == 0 -> {
+                    cameraMs = if (next == 1) 800 else 750
+                    flowMs = if (next == 1) 800 else 950
+                    flowFactorsMs = 10
+                    noiseMs = if (next == 1) 1200 else 950
+                    cameraCurve = PathInterpolator(0.25f, 0.03f, 0.24f, 1f)
+                    flowCurve = PathInterpolator(0.25f, 0.1f, 0.25f, 1f)
+                    flowFactorsCurve = posCurve; noiseCurve = posCurve
+                    if (next == 1) bgMs = 1600
+                }
+                prev == 1 && next == 2 -> {
+                    cameraMs = 500; flowMs = 800; flowFactorsMs = 0; noiseMs = 433
+                    val c = PathInterpolator(0.25f, 0.1f, 0.25f, 1f)
+                    cameraCurve = c; flowCurve = c
+                    flowFactorsCurve = scaleCurve; noiseCurve = scaleCurve
+                }
+                prev == 2 && next == 1 -> {
+                    cameraMs = 500; cameraCurve = PathInterpolator(0.25f, 0.1f, 0.25f, 1f)
+                    flowFactorsMs = 10; flowFactorsCurve = PathInterpolator(0.34f, 0.03f, 0.16f, 1f)
+                }
+            }
+            duration = max(duration, max(bgMs, max(cameraMs, max(flowMs, noiseMs))))
+        }
         if (!animate) System.arraycopy(states[mode], 0, values, 0, SIZE)
     }
 
@@ -425,19 +557,33 @@ private class CosmicScene(
         if (transitioning) {
             val ms = transitionTime.advance(nowNanos)
             for (i in 0 until SIZE) {
-                val d = when {
+                var d = when {
                     i < 2 -> posMs
                     i == 2 -> scaleMs
                     i < 5 -> 1000
                     i < 30 -> matMs
                     else -> bgMs
                 }
-                val curve = when {
+                var curve = when {
                     i < 2 -> posCurve
                     i == 2 -> scaleCurve
                     i < 5 -> smooth
                     i < 30 -> matCurve
                     else -> bgCurve
+                }
+                if (phoenix && i >= 62) {
+                    d = when {
+                        i < 69 -> noiseMs
+                        i < 85 -> flowMs
+                        i < 91 -> flowFactorsMs
+                        else -> cameraMs
+                    }
+                    curve = when {
+                        i < 69 -> noiseCurve
+                        i < 85 -> flowCurve
+                        i < 91 -> flowFactorsCurve
+                        else -> cameraCurve
+                    }
                 }
                 val elapsed = ms - if (i == 2) scaleDelay else 0
                 val t = if (d == 0) 1f else curve.getInterpolation((elapsed / d).coerceIn(0f, 1f))
@@ -488,11 +634,22 @@ private class CosmicScene(
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
         sph.use()
+        if (phoenix) {
+            val half = 720f * v[94]
+            val vertical = half * height / width.toFloat()
+            Matrix.orthoM(projection, 0, -half, half, -vertical, vertical, 0f, height * 8f)
+            Matrix.setLookAtM(view, 0, v[91], v[92], v[93], v[91] - 1f, v[92], v[93], 0f, 1f, 0f)
+            Matrix.multiplyMM(pv, 0, projection, 0, view, 0)
+        }
         sph.matrix("u_projectionViewMatrix", pv)
-        Matrix.setRotateM(model, 0, -angle, 0f, 1f, 0f)
+        Matrix.setRotateM(model, 0, if (phoenix) 90f else -angle, 0f, 1f, 0f)
         sph.matrix("u_modelMatrix", model)
-        val rad = Math.toRadians(angle.toDouble())
-        GLES30.glUniform3f(sph.at("u_eye_position"), 1000f * cos(rad).toFloat(), 0f, -1000f * sin(rad).toFloat())
+        if (phoenix) {
+            GLES30.glUniform3f(sph.at("u_eye_position"), 0f, 0f, 1000f)
+        } else {
+            val rad = Math.toRadians(angle.toDouble())
+            GLES30.glUniform3f(sph.at("u_eye_position"), 1000f * cos(rad).toFloat(), 0f, -1000f * sin(rad).toFloat())
+        }
         GLES30.glUniform3f(sph.at("u_translation"), v[0] * width, v[1] * height, 0f)
         sph.f("u_scale", v[2] * width * 0.85f)
         val t = time % 7200f
@@ -508,8 +665,18 @@ private class CosmicScene(
         sph.color("u_stripe_color_2", v, 18)
         sph.color("u_stripe_color_3", v, 22)
         sph.color("u_highlight_color", v, 26)
+        if (phoenix) {
+            for (i in NOISE_UNIFORMS.indices) sph.f(NOISE_UNIFORMS[i], v[62 + i])
+            for (i in FLOW_UNIFORMS.indices) sph.color(FLOW_UNIFORMS[i], v, 69 + i * 4)
+            for (i in FACTOR2_UNIFORMS.indices) sph.f(FACTOR2_UNIFORMS[i], v[85 + i])
+            GLES30.glUniform2f(sph.at("u_resolution"), width.toFloat(), height.toFloat())
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, noiseTex[0])
+            GLES30.glUniform1i(sph.at("u_Texture2D"), 0)
+        }
         GLES30.glBindVertexArray(arrays[0])
-        GLES30.glDrawElements(GLES30.GL_TRIANGLES, indexCount, GLES30.GL_UNSIGNED_SHORT, 0)
+        GLES30.glDrawElements(GLES30.GL_TRIANGLES, indexCount, indexType, 0)
+        if (phoenix) GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
         finalizeDynamicOpaqueAlpha()
     }
 
@@ -527,6 +694,7 @@ private class CosmicScene(
         background?.close(); background = null
         GLES30.glDeleteBuffers(3, buffers, 0)
         GLES30.glDeleteVertexArrays(2, arrays, 0)
+        GLES30.glDeleteTextures(1, noiseTex, 0)
     }
 }
 

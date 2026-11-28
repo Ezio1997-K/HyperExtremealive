@@ -10,6 +10,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -21,6 +22,7 @@ import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.SystemClock
 import android.view.Choreographer
+import android.view.Display
 import android.view.Surface
 import com.frederic22.hyperextreme.data.InfinityFlag
 import com.frederic22.hyperextreme.data.InfinityStyleSpec
@@ -61,7 +63,7 @@ internal object InfinityRenderer {
     private class Mount(
         val locked: Boolean,
         val sc: android.view.SurfaceControl,
-        val surface: Surface,
+        var surface: Surface,
         var eglSurface: EGLSurface? = null,
     )
 
@@ -70,6 +72,7 @@ internal object InfinityRenderer {
     private var choreographer: Choreographer? = null
 
     @Volatile private var runningVariant = 0
+    @Volatile private var mountAttached = false
     @Volatile private var musicYielded = false
     @Volatile private var aodActive = false
     @Volatile private var aodBrightnessConfig = 0f
@@ -105,6 +108,7 @@ internal object InfinityRenderer {
     private var currentLockAlpha = 1f
     private var currentDeskAlpha = 1f
     private var musicFadeTick: Runnable? = null
+    private var musicFadeTargetLock: Float? = null
 
     private var dirty = true
     private var framePosted = false
@@ -120,9 +124,15 @@ internal object InfinityRenderer {
     private var gyroUnregRetryTask: Runnable? = null
     private var gyroUnregAttempts = 0
     private var screenReceiver: BroadcastReceiver? = null
+    private var displayManager: DisplayManager? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
     private var musicListenerInstalled = false
 
     fun isRunning(): Boolean = runningVariant > 0
+
+    fun isMountAttached(): Boolean = mountAttached
+
+    fun isMusicYielded(): Boolean = musicYielded
 
     /** 仅当 Infinity 正在运行且开启了自定义息屏亮度（> 0）时返回 true，供 SystemUI 侧 AOD 遮罩钩子严格门控。 */
     fun hasCustomAodBrightness(): Boolean = runningVariant > 0 && aodBrightnessConfig > 0.01f
@@ -196,6 +206,7 @@ internal object InfinityRenderer {
         gestureEnabled = gesture
         gyroEnabled = gyro
         aodBrightnessConfig = if (aodBrightness > 0.01f) aodBrightness else 0f
+        mountAttached = false
         aodActive = false
         musicYielded = false
         cancelMusicFade()
@@ -251,8 +262,9 @@ internal object InfinityRenderer {
         // 四、先绘制首帧（无 buffer 不显示）
         drawMounts(both = true)
 
-        // 五、注册广播与音乐共存监听（挂载若需重试，灭屏与关闭仍可第一时间打断）
+        // 五、注册广播、显示尺寸变化与音乐共存监听（挂载若需重试，灭屏与关闭仍可第一时间打断）
         watchScreen(appCtx!!)
+        watchDisplay(appCtx!!)
         if (!musicListenerInstalled) {
             musicListenerInstalled = true
             Coexist.addListener { handler?.post { onMusicChanged() } }
@@ -264,7 +276,8 @@ internal object InfinityRenderer {
 
     private fun onAttachedReady(startedAt: Long?) {
         if (runningVariant <= 0) return
-        if (Coexist.musicCoverOn) {
+        val coverActive = Coexist.musicCoverOn || (sceneMode != 2 && Coexist.isCoverActiveRaw())
+        if (coverActive) {
             musicYielded = true
             currentLockAlpha = 0f
             currentDeskAlpha = 1f
@@ -278,8 +291,10 @@ internal object InfinityRenderer {
         InfinityFlag.pushRendering(true)
         runCatching { SpatialForegroundHider.refresh() }
         dirty = false
-        drawMounts(both = true)
-        if (motion?.active() == true || computeAodExposure().second) scheduleFrame()
+        if (!(musicYielded && sceneMode != 2)) {
+            drawMounts(both = !hasDedicatedDeskMount() || !musicYielded)
+            if (motion?.active() == true || computeAodExposure().second) scheduleFrame()
+        }
 
         if (startedAt != null) {
             HookRuntime.log(
@@ -365,8 +380,9 @@ internal object InfinityRenderer {
                     }
                 }
                 state.contains("UNLOCKED") -> {
-                    checkLeashFresh("解锁")
+                    // 先立即出桌面帧覆盖底层默认壁纸，再做 leash 新鲜度校验，避免 binder 往返拖慢解锁首帧
                     transitionTo(2, animate = true, reason = "scrim=$state")
+                    checkLeashFresh("解锁")
                 }
                 state.contains("KEYGUARD") -> {
                     if (!screenOn()) return@post
@@ -397,6 +413,17 @@ internal object InfinityRenderer {
     fun onExitAod() {
         handler?.post {
             if (runningVariant <= 0) return@post
+            val yielding = musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw()
+            if (yielding) {
+                aodActive = false
+                val desktopNow = sceneMode == 2 || (appCtx?.let { readShowingDesktop(it) } == true)
+                if (desktopNow) {
+                    transitionTo(2, animate = false, reason = "onExitAod·音乐指纹直解")
+                } else if (sceneMode == 0) {
+                    transitionTo(1, animate = false, reason = "onExitAod·音乐让路")
+                }
+                return@post
+            }
             checkLeashFresh("出AOD")
             aodActive = false
             if (sceneMode == 0) {
@@ -424,7 +451,13 @@ internal object InfinityRenderer {
     fun resetAlpha() {
         handler?.post {
             if (runningVariant <= 0) return@post
-            if (!musicYielded) {
+            val yielding = musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw()
+            if (yielding) {
+                cancelMusicFade()
+                musicYielded = true
+                currentLockAlpha = 0f
+                applyAlphaBoth(0f, 1f)
+            } else {
                 applyAlphaBoth(1f, 1f)
             }
             if (screenOn() && !aodActive && sceneMode == 0) {
@@ -437,63 +470,95 @@ internal object InfinityRenderer {
     }
 
     fun fadeOutAndStop() {
-        handler?.post {
-            if (runningVariant <= 0) return@post
-            if (musicFadeTick != null || musicYielded) return@post
-            musicYielded = true
-            HookRuntime.log(
-                "$TAG MC 全屏封面 → ${MUSIC_FADE_MS}ms 淡掉锁屏份（渲染器不停，桌面份保留 1.0）",
-            )
-            updateGyro()
-            fadeBothTo(0f, 1f)
-        }
+        handler?.post { enterMusicYieldInternal() }
     }
 
     fun resumeFromMusic() {
-        handler?.post {
-            if (runningVariant <= 0) return@post
-            cancelMusicFade()
-            if (!musicYielded && currentLockAlpha >= 0.999f) return@post
-            musicYielded = false
-            HookRuntime.log("$TAG MC 封面已撤 → 锁屏份 ${MUSIC_FADE_MS}ms 淡回 1.0（scene=$sceneMode）")
-            dirty = true
-            drawMounts(both = true)
-            updateGyro()
-            updateInputPoll()
-            runCatching { SpatialForegroundHider.refresh() }
-            fadeBothTo(1f, 1f)
-            scheduleFrame()
-        }
+        handler?.post { exitMusicYieldInternal() }
     }
 
     private fun onMusicChanged() {
         if (runningVariant <= 0) return
         if (Coexist.musicCoverOn) {
-            if (musicFadeTick != null || musicYielded) return
-            musicYielded = true
-            HookRuntime.log(
-                "$TAG MC 全屏封面 → ${MUSIC_FADE_MS}ms 淡掉锁屏份（渲染器不停，桌面份保留 1.0）",
-            )
-            updateGyro()
-            fadeBothTo(0f, 1f)
+            enterMusicYieldInternal()
         } else {
+            exitMusicYieldInternal()
+        }
+    }
+
+    private fun enterMusicYieldInternal() {
+        if (runningVariant <= 0) return
+        // 按目标方向去重：已在淡出或已收敛到 0 才跳过；若正处于反向淡入则取消旧淡变并从当前 alpha 淡出
+        if (musicYielded &&
+            (musicFadeTargetLock == 0f || (musicFadeTick == null && currentLockAlpha <= 0.001f))
+        ) {
+            return
+        }
+        cancelMusicFade()
+        musicYielded = true
+        HookRuntime.log(
+            "$TAG MC 全屏封面 → ${MUSIC_FADE_MS}ms 淡掉锁屏份（渲染器不停，桌面份保留 1.0）",
+        )
+        updateGyro()
+        fadeBothTo(0f, 1f)
+    }
+
+    private fun exitMusicYieldInternal() {
+        if (runningVariant <= 0) return
+        val unlockingToDesktop = sceneMode == 2 ||
+            Coexist.isCoverActiveRaw() ||
+            (appCtx?.let { readShowingDesktop(it) } == true)
+        if (unlockingToDesktop) {
+            if (sceneMode != 2) {
+                // 音乐 AOD 指纹直解时 Coexist 可能早于 scrim=UNLOCKED 到达：直接贴齐桌面稳态，绝不淡回锁屏份
+                transitionTo(2, animate = false, reason = "MC封面撤下·指纹直解")
+                return
+            }
+            // 已解锁到桌面：立即可靠收口让路态、确保桌面层 1.0 就绪；双层挂载时不再对锁屏份做 150ms 淡回避免盖住退场动画
+            val hadYield = musicYielded || musicFadeTick != null
             cancelMusicFade()
-            if (!musicYielded && currentLockAlpha >= 0.999f) return
             musicYielded = false
-            HookRuntime.log("$TAG MC 封面已撤 → 锁屏份 ${MUSIC_FADE_MS}ms 淡回 1.0（scene=$sceneMode）")
-            dirty = true
-            drawMounts(both = true)
+            if (hasDedicatedDeskMount()) {
+                applyAlphaBoth(currentLockAlpha, 1f)
+                if (dirty) {
+                    drawMounts(both = false)
+                    dirty = false
+                }
+            } else {
+                applyAlphaBoth(1f, 1f)
+                drawMounts(both = true)
+                dirty = false
+            }
             updateGyro()
             updateInputPoll()
-            runCatching { SpatialForegroundHider.refresh() }
-            fadeBothTo(1f, 1f)
-            scheduleFrame()
+            if (hadYield) {
+                runCatching { SpatialForegroundHider.refresh() }
+                HookRuntime.log("$TAG MC 封面已撤（已在桌面态，桌面份保持 1.0）")
+            }
+            if (motion?.active() == true) scheduleFrame()
+            return
         }
+        if (!musicYielded &&
+            (musicFadeTargetLock == 1f || (musicFadeTick == null && currentLockAlpha >= 0.999f))
+        ) {
+            return
+        }
+        cancelMusicFade()
+        musicYielded = false
+        HookRuntime.log("$TAG MC 封面已撤 → 锁屏份 ${MUSIC_FADE_MS}ms 淡回 1.0（scene=$sceneMode）")
+        dirty = true
+        drawMounts(both = !hasDedicatedDeskMount())
+        updateGyro()
+        updateInputPoll()
+        runCatching { SpatialForegroundHider.refresh() }
+        fadeBothTo(1f, 1f)
+        scheduleFrame()
     }
 
     private fun cancelMusicFade() {
         musicFadeTick?.let { handler?.removeCallbacks(it) }
         musicFadeTick = null
+        musicFadeTargetLock = null
     }
 
     /** 150ms 内把锁屏 / 桌面两份 alpha 线性渐变到目标值（起点取实际当前值，中途反向不跳变）。 */
@@ -507,11 +572,13 @@ internal object InfinityRenderer {
             then?.invoke()
             return
         }
+        musicFadeTargetLock = lockTo
         val t0 = SystemClock.elapsedRealtime()
         val r = object : Runnable {
             override fun run() {
                 if (runningVariant <= 0) {
                     musicFadeTick = null
+                    musicFadeTargetLock = null
                     return
                 }
                 val p = ((SystemClock.elapsedRealtime() - t0).toFloat() / MUSIC_FADE_MS)
@@ -524,6 +591,7 @@ internal object InfinityRenderer {
                     handler?.postDelayed(this, 16L)
                 } else {
                     musicFadeTick = null
+                    musicFadeTargetLock = null
                     then?.invoke()
                 }
             }
@@ -539,6 +607,21 @@ internal object InfinityRenderer {
         enteredAodAtMs = SystemClock.elapsedRealtime()
         unregisterGyro()
         stopInputPoll()
+        val yielding = musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw()
+        if (yielding) {
+            // 音乐锁屏让路期间按电源键息屏：严禁抬起锁屏份或绘制息屏动画帧，同时保留桌面层既有桌面帧不覆写
+            cancelMusicFade()
+            musicYielded = true
+            motion?.let { m ->
+                m.change(0, animate = false)
+                m.advance(System.nanoTime())
+            }
+            currentLockAlpha = 0f
+            applyAlphaBoth(0f, 1f)
+            dirty = false
+            HookRuntime.log("$TAG 音乐锁屏让路中静默进入 AOD（$reason，lockAlpha=0，保留桌面帧）")
+            return
+        }
         motion?.let { m ->
             m.change(0, animate = true)
             m.advance(System.nanoTime())
@@ -564,6 +647,53 @@ internal object InfinityRenderer {
         } else {
             unlockLatchUntil = 0L
         }
+        if (next == 1 && (musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw())) {
+            // 音乐锁屏亮屏回到锁屏态：保持锁屏份透明，不绘制锁屏帧也不覆写桌面份
+            cancelMusicFade()
+            musicYielded = true
+            motion?.let { m ->
+                m.change(1, animate = false)
+                m.advance(System.nanoTime())
+            }
+            currentLockAlpha = 0f
+            applyAlphaBoth(0f, 1f)
+            updateGyro()
+            updateInputPoll()
+            dirty = false
+            if (changed) HookRuntime.log("$TAG 音乐锁屏让路中静默切态 → 1（$reason）")
+            return
+        }
+        val fromMusicYield = next == 2 && (musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw())
+        if (fromMusicYield) {
+            // 音乐锁屏直接解锁到桌面：立刻解除让路并贴齐桌面稳态出帧，确保系统撤锁屏前桌面层已覆盖默认壁纸
+            cancelMusicFade()
+            musicYielded = false
+            motion?.let { m ->
+                m.change(2, animate = false)
+                m.advance(System.nanoTime())
+            }
+            if (hasDedicatedDeskMount()) {
+                currentLockAlpha = 0f
+                applyAlphaBoth(0f, 1f)
+                drawMounts(both = false)
+            } else {
+                applyAlphaBoth(1f, 1f)
+                drawMounts(both = true)
+            }
+            dirty = false
+            updateGyro()
+            updateInputPoll()
+            runCatching { SpatialForegroundHider.refresh() }
+            if (motion?.active() == true) scheduleFrame()
+            if (changed) HookRuntime.log("$TAG 音乐锁屏解锁直达桌面 → 2（$reason）")
+            return
+        }
+        // 普通非音乐场景：完整保留双层同步平滑解锁过渡动画
+        if (!changed) {
+            updateGyro()
+            updateInputPoll()
+            return
+        }
         motion?.let { m ->
             m.change(next, animate = animate)
             m.advance(System.nanoTime())
@@ -571,12 +701,10 @@ internal object InfinityRenderer {
         applyAlphaBoth(1f, 1f)
         updateGyro()
         updateInputPoll()
-        if (changed) {
-            dirty = true
-            drawMounts(both = true)
-            scheduleFrame()
-            HookRuntime.log("$TAG 切态 → $next（$reason）")
-        }
+        dirty = true
+        drawMounts(both = true)
+        scheduleFrame()
+        HookRuntime.log("$TAG 切态 → $next（$reason）")
     }
 
     /**
@@ -656,8 +784,10 @@ internal object InfinityRenderer {
         val c = context ?: return
         val sc = scene ?: return
         val m = motion ?: return
-        val targets = if (musicYielded && sceneMode == 2 && hasDedicatedDeskMount()) {
-            mounts.filter { !it.locked }
+        val targets = if (musicYielded && hasDedicatedDeskMount()) {
+            // 让路期间严格隔离锁屏份与桌面份：锁屏/AOD 绝不覆写桌面份，桌面态仅画桌面份
+            val wantLocked = sceneMode != 2
+            mounts.filter { it.locked == wantLocked }.ifEmpty { mounts }
         } else if (both || sharedLeash || mounts.size <= 1) {
             mounts
         } else {
@@ -894,6 +1024,7 @@ internal object InfinityRenderer {
                             }
                         }
                         Intent.ACTION_SCREEN_ON -> {
+                            checkDisplaySizeChanged()
                             checkLeashFresh("亮屏")
                             updateGyro()
                             updateInputPoll()
@@ -929,6 +1060,101 @@ internal object InfinityRenderer {
         runCatching { appCtx?.unregisterReceiver(rx) }
     }
 
+    // ───────────────────────────── 显示尺寸动态适配 ─────────────────────────────
+
+    private fun watchDisplay(ctx: Context) {
+        unregisterDisplay()
+        val dm = ctx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
+        val h = handler ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == Display.DEFAULT_DISPLAY && runningVariant > 0) {
+                    checkDisplaySizeChanged()
+                }
+            }
+        }
+        runCatching {
+            dm.registerDisplayListener(listener, h)
+            displayManager = dm
+            displayListener = listener
+        }
+    }
+
+    private fun unregisterDisplay() {
+        val l = displayListener ?: return
+        displayListener = null
+        runCatching { displayManager?.unregisterDisplayListener(l) }
+        displayManager = null
+    }
+
+    private fun checkDisplaySizeChanged() {
+        if (runningVariant <= 0) return
+        val metrics = Resources.getSystem().displayMetrics
+        val w = metrics.widthPixels.coerceAtLeast(1)
+        val h = metrics.heightPixels.coerceAtLeast(1)
+        if (w != screenW || h != screenH) {
+            resizeInternal(w, h)
+        }
+    }
+
+    private fun resizeInternal(newW: Int, newH: Int) {
+        val d = display ?: return
+        val c = context ?: return
+        val cfg = eglConfig ?: return
+        val ctx = appCtx ?: return
+        if (mounts.isEmpty() || runningVariant <= 0) return
+        val assets = openModuleAssets(ctx) ?: return
+
+        runCatching {
+            val txClass = Class.forName("android.view.SurfaceControl\$Transaction", false, javaClass.classLoader)
+            val tx = txClass.getConstructor().newInstance()
+            val setBufSize = txClass.getMethod(
+                "setBufferSize",
+                android.view.SurfaceControl::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            )
+            for (m in mounts) {
+                setBufSize.invoke(tx, m.sc, newW, newH)
+            }
+            txClass.getMethod("apply").invoke(tx)
+
+            EGL14.eglMakeCurrent(d, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            for (m in mounts) {
+                m.eglSurface?.let { es -> runCatching { EGL14.eglDestroySurface(d, es) } }
+                m.eglSurface = null
+                runCatching { m.surface.release() }
+                val newSurf = Surface(m.sc)
+                m.surface = newSurf
+                val newEs = EGL14.eglCreateWindowSurface(
+                    d, cfg, newSurf, intArrayOf(EGL14.EGL_NONE), 0,
+                )
+                check(newEs != null && newEs != EGL14.EGL_NO_SURFACE) { "resize eglCreateWindowSurface 失败" }
+                m.eglSurface = newEs
+            }
+            val firstEs = mounts[0].eglSurface!!
+            check(EGL14.eglMakeCurrent(d, firstEs, firstEs, c)) { "resize eglMakeCurrent 失败" }
+
+            scene?.close()
+            scene = InfinityGlScene.create(assets, runningVariant, newW, newH)
+            screenW = newW
+            screenH = newH
+            if (aodBrightnessConfig > 0.01f) {
+                aodExposure.ensureResources(newW, newH)
+            } else {
+                aodExposure.onResize(newW, newH)
+            }
+            dirty = true
+            drawMounts(both = true)
+            scheduleFrame()
+            HookRuntime.log("$TAG 显示尺寸变化 → 重建窗口缓冲、场景与曝光管线 ${newW}×${newH}")
+        }.onFailure { err ->
+            HookRuntime.log("$TAG 显示尺寸重建失败（${newW}×${newH}）：${err.message}")
+        }
+    }
+
     private fun screenOn(): Boolean = runCatching {
         val ctx = appCtx ?: return@runCatching true
         (ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: true
@@ -960,6 +1186,7 @@ internal object InfinityRenderer {
             if (attempt > 0) HookRuntime.log("$TAG 挂载重试成功（第 ${attempt + 1} 次）")
             onAttachedReady(startedAt)
         } catch (e: IllegalStateException) {
+            mountAttached = false
             val nextAttempt = attempt + 1
             if (nextAttempt >= MAX_MOUNT_RETRIES) {
                 HookRuntime.log("$TAG 挂载重试耗尽（$MAX_MOUNT_RETRIES 次）：${e.message}")
@@ -979,6 +1206,7 @@ internal object InfinityRenderer {
             mountRetryTask = task
             h.postDelayed(task, MOUNT_RETRY_DELAY_MS)
         } catch (t: Throwable) {
+            mountAttached = false
             HookRuntime.log("$TAG 挂载异常：${t.javaClass.simpleName}: ${t.message}")
             if (initial) stopInternal("挂载异常")
         }
@@ -1030,6 +1258,7 @@ internal object InfinityRenderer {
         }
         check(kept.isNotEmpty()) { "全部目标挂载失败" }
         attachedLeashSig = (lockLeash ?: deskLeash)?.toString()?.substringBefore("/@")
+        mountAttached = true
     }
 
     private fun removeSurfaceControl(sc: android.view.SurfaceControl) {
@@ -1139,6 +1368,7 @@ internal object InfinityRenderer {
     private fun stopInternal(reason: String) {
         val had = runningVariant > 0
         runningVariant = 0
+        mountAttached = false
         aodActive = false
         musicYielded = false
         aodBrightnessConfig = 0f
@@ -1153,6 +1383,7 @@ internal object InfinityRenderer {
         cancelMountRetry()
         stopInputPoll()
         unregisterGyro()
+        unregisterDisplay()
         unregisterScreen()
         runCatching { InfinityFlag.pushRendering(false) }
 

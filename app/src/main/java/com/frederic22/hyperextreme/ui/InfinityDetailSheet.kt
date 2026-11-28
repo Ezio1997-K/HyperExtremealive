@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -22,44 +21,41 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import com.frederic22.hyperextreme.data.InfinityStyleSpec
 import com.frederic22.hyperextreme.ui.nav.NavBarBottomGap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.glass.GlassBottomSheet
 import top.yukonga.miuix.kmp.squircle.squircleClip
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.io.File
 
-private const val INFINITY_PREVIEW_SCALE = 0.62f
 private val INFINITY_CARD_RADIUS = 16.dp
 private val INFINITY_CHIP_RADIUS = 12.dp
 
 /**
- * Infinity 壁纸三级详情浮页（完全复用上游 [AliveGroupSheet] 同款 [GlassBottomSheet] + Miuix 组件骨架）。
- *
- * 收口展示：
- * 1. 当前选中样式竖版预览与渲染简介（切换配色或几何两档时实时刷新）；
- * 2. 系列内配色选择器（横向色块胶囊）与几何多面体专属「星空 / 渐变」两档切换；
- * 3. 「深色压暗 / 桌面滑动跟随 / 陀螺仪视差」三项开关（玻璃卡片容器，切换即生效）；
- * 4. 底部「应用 / 取消应用」主操作按钮。
+ * Infinity 壁纸三级详情浮页（对齐上游 [AliveGroupSheet] 三态卡 + 纯净单行开关骨架）。
  */
 @Composable
 internal fun InfinityDetailSheet(
@@ -78,9 +74,24 @@ internal fun InfinityDetailSheet(
     onToggleApply: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val ctx = LocalContext.current
     val haptic = rememberClickHaptic()
     val screen = rememberScreenSizePx()
-    val density = LocalDensity.current
+    val slotsScroll = rememberScrollState()
+    val fallbackBmp = rememberCover(coverFile, null)
+
+    var triState by remember { mutableStateOf<TriStateBitmaps?>(null) }
+    LaunchedEffect(show, entry?.variant, darkMode) {
+        if (!show) return@LaunchedEffect
+        val v = entry?.variant ?: return@LaunchedEffect
+        TriStatePreviewRenderer.cachedInfinity(v, darkMode)?.let {
+            triState = it
+            return@LaunchedEffect
+        }
+        triState = withContext(Dispatchers.IO) {
+            TriStatePreviewRenderer.renderInfinity(ctx, v, darkMode)
+        }
+    }
 
     GlassBottomSheet(
         onDismissRequest = onDismiss,
@@ -94,14 +105,6 @@ internal fun InfinityDetailSheet(
             }
         },
     ) { innerPadding ->
-        val slotW: Dp = with(density) { (screen.width * CARD_WIDTH_RATIO * INFINITY_PREVIEW_SCALE).toDp() }
-        val slotH: Dp = with(density) { (slotW.value * screen.height / screen.width).dp }
-        val slotRadiusPx = rememberCardRadiusPx(
-            with(density) { slotW.toPx() },
-            screen.width.toFloat(),
-        )
-        val slotRadius: Dp = with(density) { slotRadiusPx.toDp() }
-        val cover = rememberCover(coverFile, null)
         val glassSurface = rememberGlassCardSurface()
 
         Column(
@@ -110,37 +113,19 @@ internal fun InfinityDetailSheet(
                 .verticalScroll(rememberScrollState())
                 .padding(innerPadding)
                 .padding(bottom = NavBarBottomGap),
-            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Spacer(Modifier.height(4.dp))
-
-            // ── 壁纸竖版预览卡（与 AliveGroupSheet / CoverCard 同一套 squircle 圆角与描边）──
-            Box(
-                modifier = Modifier
-                    .size(slotW, slotH)
-                    .squircleClip(slotRadius)
-                    .background(glassSurface)
-                    .squircleStroke({ CARD_STROKE_WIDTH }, { CARD_STROKE }, slotRadius),
-                contentAlignment = Alignment.Center,
-            ) {
-                CardImage(cover, Modifier.fillMaxSize())
-            }
-
-            if (entry != null) {
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = entry.summary,
-                    style = MiuixTheme.textStyles.body2,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+            // ── 顶部 AOD / 锁屏 / 桌面 三态横向卡片（对齐上游 AliveGroupSheet）──
+            TriStatePreviewRow(
+                bitmaps = triState,
+                fallback = fallbackBmp,
+                screen = screen,
+                scrollState = slotsScroll,
+            )
 
             // ── 系列内配色选择器 ──
             if (family != null && entry != null) {
                 val colorOptions = InfinityStyleSpec.colorOptionsOf(family, entry.polygonStarMode)
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(12.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -235,35 +220,32 @@ internal fun InfinityDetailSheet(
                 }
             }
 
-            // ── 参数开关卡（同 AliveGroupSheet 玻璃卡片容器）──
+            // ── 参数开关卡（对齐上游 AliveGroupSheet：纯净单行标题 + 开关，无灰色副标题）──
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 14.dp)
+                    .padding(top = 12.dp)
                     .squircleClip(INFINITY_CARD_RADIUS)
                     .background(glassSurface),
             ) {
-                InfinitySheetSwitchRow(
+                CleanSheetSwitchRow(
                     title = "深色压暗",
-                    summary = "降低整体亮度至 75%",
                     checked = darkMode,
                     onCheckedChange = {
                         haptic()
                         onDarkChange(it)
                     },
                 )
-                InfinitySheetSwitchRow(
+                CleanSheetSwitchRow(
                     title = "桌面滑动跟随",
-                    summary = "桌面翻页与跟手视差",
                     checked = gestureEnabled,
                     onCheckedChange = {
                         haptic()
                         onGestureChange(it)
                     },
                 )
-                InfinitySheetSwitchRow(
+                CleanSheetSwitchRow(
                     title = "陀螺仪视差",
-                    summary = "随设备倾斜动态偏转视角",
                     checked = gyroEnabled,
                     onCheckedChange = {
                         haptic()
@@ -272,7 +254,7 @@ internal fun InfinityDetailSheet(
                 )
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
 
             // ── 主按钮：应用 ⇄ 取消应用 ──
             val label = if (isActive) "取消应用" else "应用"
@@ -347,38 +329,6 @@ private fun PolygonModeTab(
             style = MiuixTheme.textStyles.body2,
             color = fg,
             textAlign = TextAlign.Center,
-        )
-    }
-}
-
-@Composable
-private fun InfinitySheetSwitchRow(
-    title: String,
-    summary: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MiuixTheme.textStyles.headline1,
-            )
-            Text(
-                text = summary,
-                style = MiuixTheme.textStyles.body2,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-            )
-        }
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
         )
     }
 }

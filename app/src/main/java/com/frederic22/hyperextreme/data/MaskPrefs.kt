@@ -518,7 +518,9 @@ class MaskPrefs(context: Context) {
         val key = when (family) {
             AliveDynamicStyleSpec.Family.COSMIC -> KEY_ADYN_SELECTED_COSMIC
             AliveDynamicStyleSpec.Family.BUBBLE -> KEY_ADYN_SELECTED_BUBBLE
+            AliveDynamicStyleSpec.Family.GRADIENT -> KEY_ADYN_SELECTED_GRADIENT
             AliveDynamicStyleSpec.Family.VIDEO -> KEY_ADYN_SELECTED_VIDEO
+            AliveDynamicStyleSpec.Family.STEREO -> KEY_ADYN_SELECTED_STEREO
         }
         val saved = prefs.getInt(key, family.defaultVariant)
         return if (AliveDynamicStyleSpec.familyOf(saved) == family) saved else family.defaultVariant
@@ -529,7 +531,9 @@ class MaskPrefs(context: Context) {
         val key = when (family) {
             AliveDynamicStyleSpec.Family.COSMIC -> KEY_ADYN_SELECTED_COSMIC
             AliveDynamicStyleSpec.Family.BUBBLE -> KEY_ADYN_SELECTED_BUBBLE
+            AliveDynamicStyleSpec.Family.GRADIENT -> KEY_ADYN_SELECTED_GRADIENT
             AliveDynamicStyleSpec.Family.VIDEO -> KEY_ADYN_SELECTED_VIDEO
+            AliveDynamicStyleSpec.Family.STEREO -> KEY_ADYN_SELECTED_STEREO
         }
         prefs.edit().putInt(key, variant).commit()
     }
@@ -1276,7 +1280,9 @@ class MaskPrefs(context: Context) {
         const val KEY_ADYN_ACTIVE = "adyn_active_variant"
         const val KEY_ADYN_SELECTED_COSMIC = "adyn_selected_cosmic"
         const val KEY_ADYN_SELECTED_BUBBLE = "adyn_selected_bubble"
+        const val KEY_ADYN_SELECTED_GRADIENT = "adyn_selected_gradient"
         const val KEY_ADYN_SELECTED_VIDEO = "adyn_selected_video"
+        const val KEY_ADYN_SELECTED_STEREO = "adyn_selected_stereo"
         const val KEY_ADYN_DARK = "adyn_dark"
         const val KEY_ADYN_KEEP_LOCK = "adyn_keep_lock"
         const val KEY_ADYN_CONTINUOUS = "adyn_continuous"

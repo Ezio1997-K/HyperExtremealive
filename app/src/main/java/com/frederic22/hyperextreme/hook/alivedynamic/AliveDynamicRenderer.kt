@@ -6,6 +6,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.AssetManager
 import android.content.res.Resources
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -48,6 +52,8 @@ internal object AliveDynamicRenderer {
     private const val REMOUNT_DEBOUNCE_MS = 500L
     private const val MOUNT_RETRY_DELAY_MS = 250L
     private const val MAX_MOUNT_RETRIES = 24
+    private const val MAX_GYRO_UNREG_RETRIES = 5
+    private const val GYRO_UNREG_RETRY_MS = 200L
     private const val UNLOCK_LATCH_MS = 800L
     private const val MUSIC_FADE_MS = 150L
     private const val AOD_BOOST_DELAY_MS = 550L
@@ -98,6 +104,7 @@ internal object AliveDynamicRenderer {
     private var currentLockAlpha = 1f
     private var currentDeskAlpha = 1f
     private var musicFadeTick: Runnable? = null
+    private var musicFadeTargetLock: Float? = null
 
     private var dirty = true
     private var framePosted = false
@@ -106,8 +113,27 @@ internal object AliveDynamicRenderer {
 
     private var screenReceiver: BroadcastReceiver? = null
     private var musicListenerInstalled = false
+    private var sensorManager: SensorManager? = null
+    private var gyroActive = false
+    private var gyroIdleSuppressed = false
+    private var gyroUnregRetryTask: Runnable? = null
+    private var gyroUnregAttempts = 0
+    private val gyroListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            if (!gyroActive || runningVariant <= 0) return
+            if (event.sensor.type == Sensor.TYPE_GYROSCOPE) {
+                val s = scene ?: return
+                s.onGyroscope(event.values[0], event.values[1], event.values[2], event.timestamp)
+                if (shouldKeepDrawing()) scheduleFrame()
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
 
     fun isRunning(): Boolean = runningVariant > 0
+
+    fun isMusicYielded(): Boolean = musicYielded
 
     /** 仅当 Alive 动态壁纸正在运行且开启自定义息屏亮度时返回 true，供 SystemUI AOD 遮罩钩子门控。 */
     fun hasCustomAodBrightness(): Boolean = runningVariant > 0 && aodBrightnessConfig > 0.01f
@@ -183,6 +209,7 @@ internal object AliveDynamicRenderer {
         aodBrightnessConfig = if (aodBrightness > 0.01f) aodBrightness else 0f
         aodActive = false
         musicYielded = false
+        gyroIdleSuppressed = false
         cancelMusicFade()
         currentLockAlpha = 1f
         currentDeskAlpha = 1f
@@ -237,6 +264,13 @@ internal object AliveDynamicRenderer {
                 dirty = true
                 scheduleFrame()
             },
+            onGyroIdle = {
+                if (runningVariant > 0) {
+                    gyroIdleSuppressed = true
+                    syncGyroSensor(false)
+                    if (shouldKeepDrawing()) scheduleFrame()
+                }
+            },
         )
         created.advance(System.nanoTime(), continuousMode)
         scene = created
@@ -256,7 +290,8 @@ internal object AliveDynamicRenderer {
 
     private fun onAttachedReady(startedAt: Long?) {
         if (runningVariant <= 0) return
-        if (Coexist.musicCoverOn) {
+        val coverActive = Coexist.musicCoverOn || (sceneMode != 2 && Coexist.isCoverActiveRaw())
+        if (coverActive) {
             musicYielded = true
             currentLockAlpha = 0f
             currentDeskAlpha = 1f
@@ -269,8 +304,10 @@ internal object AliveDynamicRenderer {
         AliveDynamicFlag.pushRendering(true)
         runCatching { SpatialForegroundHider.refresh() }
         dirty = false
-        drawMounts(both = true)
-        if (shouldKeepDrawing()) scheduleFrame()
+        if (!(musicYielded && sceneMode != 2)) {
+            drawMounts(both = !hasDedicatedDeskMount() || !musicYielded)
+            if (shouldKeepDrawing()) scheduleFrame()
+        }
 
         if (startedAt != null) {
             HookRuntime.log(
@@ -337,14 +374,70 @@ internal object AliveDynamicRenderer {
         }
     }
 
-    /** 统一驱动视频硬解器可见态：灭屏/AOD/MC 让路立即停用释放，唤醒/恢复重建续播。 */
-    private fun syncSceneVisibility() {
+    /** 统一驱动视频硬解器与 3D 立体陀螺仪可见态：灭屏/AOD/MC 让路/静止到期立即停用释放，唤醒/交互恢复。 */
+    private fun syncSceneVisibility(clearGyroIdle: Boolean = false) {
+        if (clearGyroIdle) gyroIdleSuppressed = false
         val visible = runningVariant > 0 &&
             screenOn() &&
             !aodActive &&
             sceneMode != 0 &&
             !(musicYielded && sceneMode != 2)
         scene?.setVisible(visible)
+        syncGyroSensor(visible && !gyroIdleSuppressed && scene?.needsGyroscope() == true)
+    }
+
+    private fun syncGyroSensor(enable: Boolean) {
+        cancelGyroUnregRetry()
+        val ctx = appCtx
+        val mgr = sensorManager ?: (ctx?.getSystemService(Context.SENSOR_SERVICE) as? SensorManager)?.also {
+            sensorManager = it
+        }
+        if (enable) {
+            if (gyroActive) return
+            val gyro = mgr?.getDefaultSensor(Sensor.TYPE_GYROSCOPE) ?: return
+            val h = handler ?: return
+            runCatching {
+                if (mgr.registerListener(gyroListener, gyro, SensorManager.SENSOR_DELAY_UI, h)) {
+                    gyroActive = true
+                    gyroUnregAttempts = 0
+                }
+            }.onFailure {
+                HookRuntime.log("$TAG 注册陀螺仪失败：${it.message}")
+            }
+        } else {
+            scene?.onGyroscopePause()
+            if (!gyroActive) return
+            if (mgr == null) {
+                gyroActive = false
+                gyroUnregAttempts = 0
+                return
+            }
+            runCatching {
+                mgr.unregisterListener(gyroListener)
+            }.onSuccess {
+                gyroActive = false
+                gyroUnregAttempts = 0
+            }.onFailure { err ->
+                gyroUnregAttempts++
+                HookRuntime.log(
+                    "$TAG 注销陀螺仪失败（第 $gyroUnregAttempts/$MAX_GYRO_UNREG_RETRIES 次）：${err.message}",
+                )
+                if (gyroUnregAttempts < MAX_GYRO_UNREG_RETRIES) {
+                    val h = handler ?: return
+                    val task = Runnable {
+                        gyroUnregRetryTask = null
+                        syncGyroSensor(false)
+                    }
+                    gyroUnregRetryTask = task
+                    h.postDelayed(task, GYRO_UNREG_RETRY_MS)
+                }
+            }
+        }
+    }
+
+    private fun cancelGyroUnregRetry() {
+        gyroUnregRetryTask?.let { handler?.removeCallbacks(it) }
+        gyroUnregRetryTask = null
     }
 
     // ───────────────────────────── 三态回调 ─────────────────────────────
@@ -359,8 +452,9 @@ internal object AliveDynamicRenderer {
                     }
                 }
                 state.contains("UNLOCKED") -> {
-                    checkLeashFresh("解锁")
+                    // 先立即出桌面帧覆盖底层默认壁纸，再做 leash 新鲜度校验
                     transitionTo(2, animate = true, reason = "scrim=$state")
+                    checkLeashFresh("解锁")
                 }
                 state.contains("KEYGUARD") -> {
                     if (!screenOn()) return@post
@@ -390,6 +484,17 @@ internal object AliveDynamicRenderer {
     fun onExitAod() {
         handler?.post {
             if (runningVariant <= 0) return@post
+            val yielding = musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw()
+            if (yielding) {
+                aodActive = false
+                val desktopNow = sceneMode == 2 || (appCtx?.let { readShowingDesktop(it) } == true)
+                if (desktopNow) {
+                    transitionTo(2, animate = false, reason = "onExitAod·音乐指纹直解")
+                } else if (sceneMode == 0) {
+                    transitionTo(1, animate = false, reason = "onExitAod·音乐让路")
+                }
+                return@post
+            }
             checkLeashFresh("出AOD")
             aodActive = false
             if (sceneMode == 0) {
@@ -415,7 +520,15 @@ internal object AliveDynamicRenderer {
     fun resetAlpha() {
         handler?.post {
             if (runningVariant <= 0) return@post
-            applyAlphaBoth(1f, 1f)
+            val yielding = musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw()
+            if (yielding) {
+                cancelMusicFade()
+                musicYielded = true
+                currentLockAlpha = 0f
+                applyAlphaBoth(0f, 1f)
+            } else {
+                applyAlphaBoth(1f, 1f)
+            }
             if (screenOn() && !aodActive && sceneMode == 0) {
                 transitionTo(1, animate = true, reason = "resetAlpha")
             } else {
@@ -425,57 +538,89 @@ internal object AliveDynamicRenderer {
     }
 
     fun fadeOutAndStop() {
-        handler?.post {
-            if (runningVariant <= 0) return@post
-            if (musicFadeTick != null || musicYielded) return@post
-            musicYielded = true
-            HookRuntime.log("$TAG MC 全屏封面 → ${MUSIC_FADE_MS}ms 淡掉锁屏份（桌面份保留 1.0）")
-            syncSceneVisibility()
-            fadeBothTo(0f, 1f)
-        }
+        handler?.post { enterMusicYieldInternal() }
     }
 
     fun resumeFromMusic() {
-        handler?.post {
-            if (runningVariant <= 0) return@post
-            cancelMusicFade()
-            if (!musicYielded && currentLockAlpha >= 0.999f) return@post
-            musicYielded = false
-            HookRuntime.log("$TAG MC 封面已撤 → 锁屏份 ${MUSIC_FADE_MS}ms 淡回 1.0（scene=$sceneMode）")
-            syncSceneVisibility()
-            dirty = true
-            drawMounts(both = true)
-            runCatching { SpatialForegroundHider.refresh() }
-            fadeBothTo(1f, 1f)
-            scheduleFrame()
-        }
+        handler?.post { exitMusicYieldInternal() }
     }
 
     private fun onMusicChanged() {
         if (runningVariant <= 0) return
         if (Coexist.musicCoverOn) {
-            if (musicFadeTick != null || musicYielded) return
-            musicYielded = true
-            HookRuntime.log("$TAG MC 全屏封面 → ${MUSIC_FADE_MS}ms 淡掉锁屏份（桌面份保留 1.0）")
-            syncSceneVisibility()
-            fadeBothTo(0f, 1f)
+            enterMusicYieldInternal()
         } else {
-            cancelMusicFade()
-            if (!musicYielded && currentLockAlpha >= 0.999f) return
-            musicYielded = false
-            HookRuntime.log("$TAG MC 封面已撤 → 锁屏份 ${MUSIC_FADE_MS}ms 淡回 1.0（scene=$sceneMode）")
-            syncSceneVisibility()
-            dirty = true
-            drawMounts(both = true)
-            runCatching { SpatialForegroundHider.refresh() }
-            fadeBothTo(1f, 1f)
-            scheduleFrame()
+            exitMusicYieldInternal()
         }
+    }
+
+    private fun enterMusicYieldInternal() {
+        if (runningVariant <= 0) return
+        if (musicYielded &&
+            (musicFadeTargetLock == 0f || (musicFadeTick == null && currentLockAlpha <= 0.001f))
+        ) {
+            return
+        }
+        cancelMusicFade()
+        musicYielded = true
+        HookRuntime.log("$TAG MC 全屏封面 → ${MUSIC_FADE_MS}ms 淡掉锁屏份（桌面份保留 1.0）")
+        syncSceneVisibility()
+        fadeBothTo(0f, 1f)
+    }
+
+    private fun exitMusicYieldInternal() {
+        if (runningVariant <= 0) return
+        val unlockingToDesktop = sceneMode == 2 ||
+            Coexist.isCoverActiveRaw() ||
+            (appCtx?.let { readShowingDesktop(it) } == true)
+        if (unlockingToDesktop) {
+            if (sceneMode != 2) {
+                // 音乐 AOD 指纹直解时 Coexist 可能早于 scrim=UNLOCKED 到达：直接贴齐桌面稳态，绝不淡回锁屏份
+                transitionTo(2, animate = false, reason = "MC封面撤下·指纹直解")
+                return
+            }
+            val hadYield = musicYielded || musicFadeTick != null
+            cancelMusicFade()
+            musicYielded = false
+            syncSceneVisibility()
+            if (hasDedicatedDeskMount()) {
+                applyAlphaBoth(currentLockAlpha, 1f)
+                if (dirty) {
+                    drawMounts(both = false)
+                    dirty = false
+                }
+            } else {
+                applyAlphaBoth(1f, 1f)
+                drawMounts(both = true)
+                dirty = false
+            }
+            if (hadYield) {
+                runCatching { SpatialForegroundHider.refresh() }
+                HookRuntime.log("$TAG MC 封面已撤（已在桌面态，桌面份保持 1.0）")
+            }
+            if (shouldKeepDrawing()) scheduleFrame()
+            return
+        }
+        if (!musicYielded &&
+            (musicFadeTargetLock == 1f || (musicFadeTick == null && currentLockAlpha >= 0.999f))
+        ) {
+            return
+        }
+        cancelMusicFade()
+        musicYielded = false
+        HookRuntime.log("$TAG MC 封面已撤 → 锁屏份 ${MUSIC_FADE_MS}ms 淡回 1.0（scene=$sceneMode）")
+        syncSceneVisibility()
+        dirty = true
+        drawMounts(both = !hasDedicatedDeskMount())
+        runCatching { SpatialForegroundHider.refresh() }
+        fadeBothTo(1f, 1f)
+        scheduleFrame()
     }
 
     private fun cancelMusicFade() {
         musicFadeTick?.let { handler?.removeCallbacks(it) }
         musicFadeTick = null
+        musicFadeTargetLock = null
     }
 
     private fun fadeBothTo(lockTo: Float, deskTo: Float, then: (() -> Unit)? = null) {
@@ -486,11 +631,13 @@ internal object AliveDynamicRenderer {
             then?.invoke()
             return
         }
+        musicFadeTargetLock = lockTo
         val t0 = SystemClock.elapsedRealtime()
         val r = object : Runnable {
             override fun run() {
                 if (runningVariant <= 0) {
                     musicFadeTick = null
+                    musicFadeTargetLock = null
                     return
                 }
                 val p = ((SystemClock.elapsedRealtime() - t0).toFloat() / MUSIC_FADE_MS).coerceIn(0f, 1f)
@@ -502,6 +649,7 @@ internal object AliveDynamicRenderer {
                     handler?.postDelayed(this, 16L)
                 } else {
                     musicFadeTick = null
+                    musicFadeTargetLock = null
                     then?.invoke()
                 }
             }
@@ -515,6 +663,22 @@ internal object AliveDynamicRenderer {
         sceneMode = 0
         unlockLatchUntil = 0L
         enteredAodAtMs = SystemClock.elapsedRealtime()
+        val yielding = musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw()
+        if (yielding) {
+            // 音乐锁屏让路期间按电源键息屏：严禁抬起锁屏份或绘制息屏动画帧，同时保留桌面层既有桌面帧不覆写
+            cancelMusicFade()
+            musicYielded = true
+            syncSceneVisibility()
+            scene?.let { s ->
+                s.change(0, animate = false)
+                s.advance(System.nanoTime(), continuous = false)
+            }
+            currentLockAlpha = 0f
+            applyAlphaBoth(0f, 1f)
+            dirty = false
+            HookRuntime.log("$TAG 音乐锁屏让路中静默进入 AOD（$reason，lockAlpha=0，保留桌面帧）")
+            return
+        }
         syncSceneVisibility()
         scene?.let { s ->
             s.change(0, animate = true)
@@ -537,18 +701,59 @@ internal object AliveDynamicRenderer {
         val changed = next != sceneMode
         sceneMode = next
         unlockLatchUntil = if (next == 2) SystemClock.elapsedRealtime() + UNLOCK_LATCH_MS else 0L
-        syncSceneVisibility()
+        if (next == 1 && (musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw())) {
+            cancelMusicFade()
+            musicYielded = true
+            syncSceneVisibility(clearGyroIdle = true)
+            scene?.let { s ->
+                s.change(1, animate = false)
+                s.advance(System.nanoTime(), continuous = false)
+            }
+            currentLockAlpha = 0f
+            applyAlphaBoth(0f, 1f)
+            dirty = false
+            if (changed) HookRuntime.log("$TAG 音乐锁屏让路中静默切态 → 1（$reason）")
+            return
+        }
+        val fromMusicYield = next == 2 && (musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw())
+        if (fromMusicYield) {
+            // 音乐锁屏直接解锁到桌面：立刻解除让路并贴齐桌面稳态出帧，确保系统撤锁屏前桌面层已覆盖默认壁纸
+            cancelMusicFade()
+            musicYielded = false
+            syncSceneVisibility(clearGyroIdle = true)
+            scene?.let { s ->
+                s.change(2, animate = false)
+                s.advance(System.nanoTime(), continuousMode)
+            }
+            if (hasDedicatedDeskMount()) {
+                currentLockAlpha = 0f
+                applyAlphaBoth(0f, 1f)
+                drawMounts(both = false)
+            } else {
+                applyAlphaBoth(1f, 1f)
+                drawMounts(both = true)
+            }
+            dirty = false
+            runCatching { SpatialForegroundHider.refresh() }
+            if (shouldKeepDrawing()) scheduleFrame()
+            if (changed) HookRuntime.log("$TAG 音乐锁屏解锁直达桌面 → 2（$reason）")
+            return
+        }
+        // 普通非音乐场景：完整保留双层同步平滑解锁过渡动画
+        if (!changed) {
+            syncSceneVisibility(clearGyroIdle = true)
+            return
+        }
+        syncSceneVisibility(clearGyroIdle = true)
         scene?.let { s ->
             s.change(next, animate = animate)
             s.advance(System.nanoTime(), continuousMode)
         }
         applyAlphaBoth(1f, 1f)
-        if (changed) {
-            dirty = true
-            drawMounts(both = true)
-            scheduleFrame()
-            HookRuntime.log("$TAG 切态 → $next（$reason）")
-        }
+        dirty = true
+        drawMounts(both = true)
+        scheduleFrame()
+        HookRuntime.log("$TAG 切态 → $next（$reason）")
     }
 
     private fun computeAodExposure(): Pair<Float, Boolean> {
@@ -622,8 +827,10 @@ internal object AliveDynamicRenderer {
         val d = display ?: return
         val c = context ?: return
         val s = scene ?: return
-        val targets = if (musicYielded && sceneMode == 2 && hasDedicatedDeskMount()) {
-            mounts.filter { !it.locked }
+        val targets = if (musicYielded && hasDedicatedDeskMount()) {
+            // 让路期间严格隔离锁屏份与桌面份：锁屏/AOD 绝不覆写桌面份，桌面态仅画桌面份
+            val wantLocked = sceneMode != 2
+            mounts.filter { it.locked == wantLocked }.ifEmpty { mounts }
         } else if (both || sharedLeash || mounts.size <= 1) {
             mounts
         } else {
@@ -670,7 +877,7 @@ internal object AliveDynamicRenderer {
                         }
                         Intent.ACTION_SCREEN_ON -> {
                             checkLeashFresh("亮屏")
-                            syncSceneVisibility()
+                            syncSceneVisibility(clearGyroIdle = true)
                             if (shouldKeepDrawing()) scheduleFrame()
                         }
                         Intent.ACTION_USER_PRESENT -> {
@@ -679,7 +886,7 @@ internal object AliveDynamicRenderer {
                                 transitionTo(2, animate = true, reason = "USER_PRESENT")
                             } else {
                                 unlockLatchUntil = SystemClock.elapsedRealtime() + UNLOCK_LATCH_MS
-                                syncSceneVisibility()
+                                syncSceneVisibility(clearGyroIdle = true)
                                 if (shouldKeepDrawing()) scheduleFrame()
                             }
                         }
@@ -919,6 +1126,7 @@ internal object AliveDynamicRenderer {
         choreographer?.removeFrameCallback(frameCallback)
         cancelMusicFade()
         cancelMountRetry()
+        syncGyroSensor(false)
         unregisterScreen()
         runCatching { AliveDynamicFlag.pushRendering(false) }
 

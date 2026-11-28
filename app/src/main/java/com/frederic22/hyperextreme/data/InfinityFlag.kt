@@ -1,7 +1,9 @@
 package com.frederic22.hyperextreme.data
 
+import android.content.Context
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Infinity 壁纸跨进程状态属性（与 [AliveFlag] / [SpatialFlag] / [RasterFlag] 完全隔离）。
@@ -43,16 +45,10 @@ object InfinityFlag {
     private val serialExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "he-infinity-flag").apply { isDaemon = true }
     }
+    private val stateGeneration = AtomicLong(0L)
 
-    fun push(
-        active: Boolean,
-        variant: Int = 0,
-        dark: Boolean = false,
-        gesture: Boolean = true,
-        gyro: Boolean = true,
-        aodBrightness: Float = 0f,
-    ) {
-        val brightStr = if (active && aodBrightness > 0.01f) {
+    private fun formatBrightness(active: Boolean, aodBrightness: Float): String =
+        if (active && aodBrightness > 0.01f) {
             String.format(
                 Locale.US,
                 "%.2f",
@@ -64,6 +60,17 @@ object InfinityFlag {
         } else {
             "0"
         }
+
+    fun push(
+        active: Boolean,
+        variant: Int = 0,
+        dark: Boolean = false,
+        gesture: Boolean = true,
+        gyro: Boolean = true,
+        aodBrightness: Float = 0f,
+    ) {
+        stateGeneration.incrementAndGet()
+        val brightStr = formatBrightness(active, aodBrightness)
         val script = "setprop $PROP_ACTIVE ${if (active) 1 else 0}; " +
             "setprop $PROP_VARIANT ${if (active) variant else 0}; " +
             "setprop $PROP_DARK ${if (dark) 1 else 0}; " +
@@ -76,6 +83,40 @@ object InfinityFlag {
                 android.util.Log.w(
                     "HyperExtreme",
                     "InfinityFlag: setprop 失败（${r?.output?.take(160) ?: "异常"}）",
+                )
+            }
+        }
+    }
+
+    /**
+     * 滑块 / 开关调参专用：仅提交选项属性，绝不重设 `PROP_ACTIVE`；
+     * 在串行写入端核对代际与当前持久化激活款式，已停用或已换款时丢弃过期请求。
+     */
+    fun pushOptionsIfActive(
+        ctx: Context,
+        expectedVariant: Int,
+        dark: Boolean,
+        gesture: Boolean,
+        gyro: Boolean,
+        aodBrightness: Float,
+    ) {
+        if (expectedVariant <= 0) return
+        val app = ctx.applicationContext ?: ctx
+        val gen = stateGeneration.get()
+        val brightStr = formatBrightness(active = true, aodBrightness = aodBrightness)
+        val script = "setprop $PROP_DARK ${if (dark) 1 else 0}; " +
+            "setprop $PROP_GESTURE ${if (gesture) 1 else 0}; " +
+            "setprop $PROP_GYRO ${if (gyro) 1 else 0}; " +
+            "setprop $PROP_AOD_BRIGHTNESS $brightStr"
+        serialExecutor.execute {
+            if (gen != stateGeneration.get()) return@execute
+            val persisted = runCatching { MaskPrefs(app).infinityActiveVariant }.getOrDefault(0)
+            if (persisted != expectedVariant || persisted <= 0) return@execute
+            val r = runCatching { RootShell.run(script) }.getOrNull()
+            if (r == null || !r.ok) {
+                android.util.Log.w(
+                    "HyperExtreme",
+                    "InfinityFlag: 同步选项失败（${r?.output?.take(160) ?: "异常"}）",
                 )
             }
         }

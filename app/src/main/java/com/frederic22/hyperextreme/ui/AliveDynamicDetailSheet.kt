@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -22,38 +21,41 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import com.frederic22.hyperextreme.data.AliveDynamicStyleSpec
 import com.frederic22.hyperextreme.ui.nav.NavBarBottomGap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.IconButton
-import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.glass.GlassBottomSheet
 import top.yukonga.miuix.kmp.squircle.squircleClip
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.io.File
 
-private const val ADYN_PREVIEW_SCALE = 0.62f
 private val ADYN_CARD_RADIUS = 16.dp
 private val ADYN_CHIP_RADIUS = 12.dp
 
 /**
- * Alive 动态壁纸三级详情浮页（完全复用上游 Miuix [GlassBottomSheet] + 玻璃卡片骨架）。
+ * Alive 动态壁纸三级详情浮页（对齐上游 [AliveGroupSheet] 三态卡 + 纯净单行开关骨架）。
  */
 @Composable
 internal fun AliveDynamicDetailSheet(
@@ -72,9 +74,25 @@ internal fun AliveDynamicDetailSheet(
     onToggleApply: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val ctx = LocalContext.current
     val haptic = rememberClickHaptic()
     val screen = rememberScreenSizePx()
-    val density = LocalDensity.current
+    val slotsScroll = rememberScrollState()
+    val fallbackBmp = rememberCover(coverFile, null)
+
+    val effectiveKeepLock = if (entry?.supportsKeepLock == true) keepLock else false
+    var triState by remember { mutableStateOf<TriStateBitmaps?>(null) }
+    LaunchedEffect(show, entry?.variant, darkMode, effectiveKeepLock) {
+        if (!show) return@LaunchedEffect
+        val v = entry?.variant ?: return@LaunchedEffect
+        TriStatePreviewRenderer.cachedAliveDynamic(v, darkMode, effectiveKeepLock)?.let {
+            triState = it
+            return@LaunchedEffect
+        }
+        triState = withContext(Dispatchers.IO) {
+            TriStatePreviewRenderer.renderAliveDynamic(ctx, v, darkMode, effectiveKeepLock)
+        }
+    }
 
     GlassBottomSheet(
         onDismissRequest = onDismiss,
@@ -88,14 +106,6 @@ internal fun AliveDynamicDetailSheet(
             }
         },
     ) { innerPadding ->
-        val slotW: Dp = with(density) { (screen.width * CARD_WIDTH_RATIO * ADYN_PREVIEW_SCALE).toDp() }
-        val slotH: Dp = with(density) { (slotW.value * screen.height / screen.width).dp }
-        val slotRadiusPx = rememberCardRadiusPx(
-            with(density) { slotW.toPx() },
-            screen.width.toFloat(),
-        )
-        val slotRadius: Dp = with(density) { slotRadiusPx.toDp() }
-        val cover = rememberCover(coverFile, null)
         val glassSurface = rememberGlassCardSurface()
 
         Column(
@@ -104,36 +114,19 @@ internal fun AliveDynamicDetailSheet(
                 .verticalScroll(rememberScrollState())
                 .padding(innerPadding)
                 .padding(bottom = NavBarBottomGap),
-            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Spacer(Modifier.height(4.dp))
+            // ── 顶部 AOD / 锁屏 / 桌面 三态横向卡片（对齐上游 AliveGroupSheet）──
+            TriStatePreviewRow(
+                bitmaps = triState,
+                fallback = fallbackBmp,
+                screen = screen,
+                scrollState = slotsScroll,
+            )
 
-            Box(
-                modifier = Modifier
-                    .size(slotW, slotH)
-                    .squircleClip(slotRadius)
-                    .background(glassSurface)
-                    .squircleStroke({ CARD_STROKE_WIDTH }, { CARD_STROKE }, slotRadius),
-                contentAlignment = Alignment.Center,
-            ) {
-                CardImage(cover, Modifier.fillMaxSize())
-            }
-
-            if (entry != null) {
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = entry.summary,
-                    style = MiuixTheme.textStyles.body2,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-
-            // 系列内款式胶囊列表（MVP 单款也会显示当前色标，1B-2 扩充全量款式即自动铺开）
+            // ── 系列内款式色标胶囊列表 ──
             if (family != null && entry != null) {
                 val options = AliveDynamicStyleSpec.entriesOf(family)
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(12.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -189,17 +182,16 @@ internal fun AliveDynamicDetailSheet(
                 }
             }
 
-            // ── 系列自适应参数玻璃卡 ──
+            // ── 系列自适应参数玻璃卡（对齐上游 AliveGroupSheet：纯净单行标题 + 开关，无灰色副标题）──
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 14.dp)
+                    .padding(top = 12.dp)
                     .squircleClip(ADYN_CARD_RADIUS)
                     .background(glassSurface),
             ) {
-                AdynSheetSwitchRow(
+                CleanSheetSwitchRow(
                     title = "深色外观",
-                    summary = "切换为该动态主题的深色配色与暗态材质",
                     checked = darkMode,
                     onCheckedChange = {
                         haptic()
@@ -207,9 +199,8 @@ internal fun AliveDynamicDetailSheet(
                     },
                 )
                 if (entry?.supportsKeepLock == true) {
-                    AdynSheetSwitchRow(
+                    CleanSheetSwitchRow(
                         title = "桌面保持锁屏构图",
-                        summary = "解锁到桌面后保持锁屏态球体/气泡构图",
                         checked = keepLock,
                         onCheckedChange = {
                             haptic()
@@ -218,14 +209,8 @@ internal fun AliveDynamicDetailSheet(
                     )
                 }
                 if (entry?.supportsContinuous == true) {
-                    val contSummary = if (entry.family == AliveDynamicStyleSpec.Family.VIDEO) {
-                        "关闭后播满 8 秒缓停省电，开启则持续循环播放"
-                    } else {
-                        "关闭后转场完成即自动停帧省电，开启则持续缓慢流动"
-                    }
-                    AdynSheetSwitchRow(
+                    CleanSheetSwitchRow(
                         title = "持续流动",
-                        summary = contSummary,
                         checked = continuous,
                         onCheckedChange = {
                             haptic()
@@ -235,7 +220,7 @@ internal fun AliveDynamicDetailSheet(
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
 
             val label = if (isActive) "取消应用" else "应用"
             val bg by animateColorAsState(
@@ -270,38 +255,6 @@ internal fun AliveDynamicDetailSheet(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun AdynSheetSwitchRow(
-    title: String,
-    summary: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MiuixTheme.textStyles.headline1,
-            )
-            Text(
-                text = summary,
-                style = MiuixTheme.textStyles.body2,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-            )
-        }
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-        )
     }
 }
 

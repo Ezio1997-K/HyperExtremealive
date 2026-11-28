@@ -460,6 +460,8 @@ internal object AliveRenderer {
 
     fun isRunning(): Boolean = runningKey != null
 
+    fun isMusicYielded(): Boolean = musicYielded
+
     // ───────────────────────────── 启动 ─────────────────────────────
 
     fun start(ctx: Context, key: String, scope: Int) {
@@ -1278,6 +1280,30 @@ internal object AliveRenderer {
                     val lockNow = KeyguardContentGate.state == KeyguardContentGate.STATE_KEYGUARD ||
                         KeyguardContentGate.state == KeyguardContentGate.STATE_SHADE_LOCKED
                     if (lockNow) {
+                        if (musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw()) {
+                            // 音乐锁屏让路中：静默同步锁屏态并保持锁屏份 0.0，不触发 AOD→锁屏 动画或 forceBackToLock
+                            resetAodFlags()
+                            aodExitTick?.let { handler?.removeCallbacks(it) }
+                            aodExitTick = null
+                            aodMirrorOff?.let { handler?.removeCallbacks(it) }
+                            aodMirrorOff = null
+                            mirrorToDesk = false
+                            musicFadeTick?.let { handler?.removeCallbacks(it) }
+                            musicFadeTick = null
+                            musicYielded = true
+                            showingDesktop = false
+                            deskShown = false
+                            prevMode = mode
+                            mode = 1
+                            AliveGlCore.stateFor(1, expandedScale).copyInto(lens)
+                            ratio[0] = 0f; ratio[1] = 1f; ratio[2] = 0f
+                            ratioDur = 0L; animDur = 0L
+                            if (isMaskStyle()) AliveLiuguang.snapTo(false, desktop = false)
+                            currentAlpha = 0f
+                            applyAlphaBoth(0f, 1f)
+                            dirty = false
+                            return@post
+                        }
                         if (aodActive || mode == 0) {
                             // **AOD → 锁屏：保持原路径**（2026-11-23）。这里 ratio 要跑
                             // `blendDuration(0)=950ms` 的转场（球收拢 / 相片展开），
@@ -1380,6 +1406,44 @@ internal object AliveRenderer {
         HookRuntime.log("$TAG 已强制回锁屏份（mode=1，ratio=(0,1,0)，层=锁屏）")
     }
 
+    /** 音乐锁屏让路态（含 AOD 指纹直解）直接贴齐桌面稳态：跳过 AOD→桌面 / 亮屏入场动画，锁屏份保持 0、桌面份 1。 */
+    private fun snapToDesktopFromMusicYield(reason: String) {
+        aodExitTick?.let { handler?.removeCallbacks(it) }
+        aodExitTick = null
+        fadeTick?.let { handler?.removeCallbacks(it) }
+        fadeTick = null
+        aodMirrorOff?.let { handler?.removeCallbacks(it) }
+        aodMirrorOff = null
+        musicFadeTick?.let { handler?.removeCallbacks(it) }
+        musicFadeTick = null
+        unlocking = false
+        aodActive = false
+        dim = 1f
+        mirrorToDesk = false
+        musicYielded = false
+        prevMode = mode
+        mode = 2
+        AliveGlCore.stateFor(2, expandedScale).copyInto(lens)
+        ratio[0] = 0f; ratio[1] = 0f; ratio[2] = 1f
+        ratioDur = 0L; animDur = 0L
+        if (isMaskStyle()) AliveLiuguang.snapTo(false, desktop = true)
+        showingDesktop = true
+        deskShown = true
+        fadeDoneAt = SystemClock.elapsedRealtime()
+        runCatching { AliveOverlay.fadeOutOnUnlock() }
+        if (!sharedLeash) {
+            runCatching { prewarmDesktop() }
+            currentAlpha = 0f
+            applyAlphaBoth(0f, 1f)
+            dirty = false
+        } else {
+            applyAlphaBoth(1f, 1f)
+            dirty = true
+            if (screenOn()) forceDraw()
+        }
+        HookRuntime.log("$TAG 音乐锁屏直达桌面稳态（$reason，跳过入场/放大动画）")
+    }
+
     /** [onEnterAod] 的主体（已在 handler 里）。 */
     private fun enterAodInternal(black: Float) {
         aodExitTick?.let { handler?.removeCallbacks(it) }
@@ -1401,6 +1465,24 @@ internal object AliveRenderer {
         val fromDesktop = deskShown || mode == 2
         showingDesktop = false
         aodFromDesktop = fromDesktop
+        if (musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw()) {
+            // 音乐锁屏激活期间按电源键息屏：锁定锁屏份 alpha=0、静默同步内部 AOD 态，不绘制息屏动画帧、保留桌面份 1.0
+            musicFadeTick?.let { handler?.removeCallbacks(it) }
+            musicFadeTick = null
+            musicYielded = true
+            deskShown = false
+            prevMode = mode
+            mode = 0
+            AliveGlCore.stateFor(0, expandedScale).copyInto(lens)
+            ratio[0] = 1f; ratio[1] = 0f; ratio[2] = 0f
+            ratioDur = 0L; animDur = 0L
+            if (isMaskStyle()) AliveLiuguang.snapTo(true, desktop = false)
+            currentAlpha = 0f
+            applyAlphaBoth(0f, 1f)
+            dirty = false
+            HookRuntime.log("$TAG 音乐锁屏让路中静默进入 AOD（lockAlpha=0，保留桌面份 1.0）")
+            return
+        }
         if (fromDesktop && mode != 2) {
             val driftedMode = mode
             // **起点按物理画面归位**（2026-11-09「桌面到 AOD 偶发先到锁屏态」）。
@@ -1513,6 +1595,10 @@ internal object AliveRenderer {
 
     /** [fadeOutOnUnlock] 的主体（已在 handler 里，且已过 `fadeTick` / `screenOn` 检查）。 */
     private fun fadeInternal() {
+        if (musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw()) {
+            snapToDesktopFromMusicYield("scrim=UNLOCKED")
+            return
+        }
         runCatching { AliveOverlay.fadeOutOnUnlock() }
         if (aodActive) {
             aodActive = false
@@ -1542,6 +1628,33 @@ internal object AliveRenderer {
     fun onExitAod() {
         handler?.post {
             if (runningKey == null) return@post
+            if (musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw()) {
+                aodMirrorOff?.let { handler?.removeCallbacks(it) }
+                aodMirrorOff = null
+                mirrorToDesk = false
+                aodActive = false
+                dim = 1f
+                if (queryKeyguardLocked() == false || showingDesktop || deskShown) {
+                    snapToDesktopFromMusicYield("onExitAod·指纹直解")
+                } else {
+                    musicFadeTick?.let { handler?.removeCallbacks(it) }
+                    musicFadeTick = null
+                    musicYielded = true
+                    showingDesktop = false
+                    deskShown = false
+                    prevMode = mode
+                    mode = 1
+                    AliveGlCore.stateFor(1, expandedScale).copyInto(lens)
+                    ratio[0] = 0f; ratio[1] = 1f; ratio[2] = 0f
+                    ratioDur = 0L; animDur = 0L
+                    if (isMaskStyle()) AliveLiuguang.snapTo(false, desktop = false)
+                    currentAlpha = 0f
+                    applyAlphaBoth(0f, 1f)
+                    dirty = false
+                    HookRuntime.log("$TAG 音乐锁屏让路中静默退出 AOD（lockAlpha=0）")
+                }
+                return@post
+            }
             checkLeashFresh("出 AOD")
             aodActive = false
             dim = 1f
@@ -1582,6 +1695,10 @@ internal object AliveRenderer {
         val h = handler ?: return
         h.post {
             if (runningKey == null) return@post
+            if (musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw()) {
+                snapToDesktopFromMusicYield("fadeOutOnUnlock")
+                return@post
+            }
             // AOD 直接解锁不经过 onExitAod ⇒ 这里无条件复位
             if (dim < 0.999f) {
                 dim = 1f
@@ -1968,6 +2085,12 @@ internal object AliveRenderer {
                 return@post
             }
             if (!showingDesktop) {
+                if (musicYielded || Coexist.musicCoverOn || Coexist.isCoverActiveRaw()) {
+                    musicYielded = true
+                    currentAlpha = 0f
+                    applyAlphaBoth(0f, 1f)
+                    return@post
+                }
                 if (abs(currentAlpha - 1f) > 0.001f) {
                     applyAlpha(lockScs(), 1f)
                 }
@@ -2128,7 +2251,18 @@ internal object AliveRenderer {
 
     /** 退出封面：锁屏份淡回（渲染器一直在跑，不需要重建）。 */
     fun resumeFromMusic() {
+        handler?.post { resumeFromMusicInternal() }
+    }
+
+    private fun resumeFromMusicInternal() {
+        if (runningKey == null) return
         if (!musicYielded) return
+        // 若正在解锁到桌面（含音乐 AOD 指纹直解：Coexist.musicCoverOn 先因 keyguardVisible=false 翻 false，
+        // 而 isCoverActiveRaw() 仍为 true），直接贴齐桌面稳态，绝不把锁屏份淡回 1.0
+        if (showingDesktop || deskShown || mode == 2 || Coexist.isCoverActiveRaw() || queryKeyguardLocked() == false) {
+            snapToDesktopFromMusicYield("MC封面撤下·进桌面")
+            return
+        }
         musicYielded = false
         HookRuntime.log("$TAG MC 封面已撤 → 锁屏份淡回 1.0")
         fadeBothTo(if (showingDesktop) 0f else 1f, if (showingDesktop) 1f else 0f, null)
@@ -2139,7 +2273,7 @@ internal object AliveRenderer {
             // 退出封面：取消可能还在跑的淡出，然后淡回来
             musicFadeTick?.let { handler?.removeCallbacks(it) }
             musicFadeTick = null
-            resumeFromMusic()
+            resumeFromMusicInternal()
             return
         }
         fadeOutAndStop()

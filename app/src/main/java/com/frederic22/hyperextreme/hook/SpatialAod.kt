@@ -107,32 +107,59 @@ internal object SpatialAod {
                     // 只拦 Alive 这一条：四条壁纸链互斥，此刻空间 / 光栅不可能在跑；
                     // 而 Alive 需要 AOD 持续自转，本来就不能让系统把壁纸压没。
                     if (show == false && AliveRenderer.isRunning()) {
-                        runCatching { AliveRenderer.onEnterAod(black ?: 1f) }
+                        val musicYield = Coexist.musicCoverOn ||
+                            Coexist.isCoverActiveRaw() ||
+                            AliveRenderer.isMusicYielded()
+                        if (!musicYield) {
+                            runCatching { AliveRenderer.onEnterAod(black ?: 1f) }
+                            log(
+                                "Alive 在跑 ⇒ 拦下 doWallpaperBlackAnim（不压黑，" +
+                                    "black=${"%.2f".format(black ?: 1f)}）",
+                            )
+                            return null
+                        }
                         log(
-                            "Alive 在跑 ⇒ 拦下 doWallpaperBlackAnim（不压黑，" +
-                                "black=${"%.2f".format(black ?: 1f)}）",
+                            "Alive 音乐锁屏让路中 ⇒ 放行原生 doWallpaperBlackAnim" +
+                                "（black=${"%.2f".format(black ?: 1f)}）",
                         )
-                        return null
                     }
                     if (show == false && com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.isRunning()) {
-                        runCatching {
-                            com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.onEnterAod(black ?: 1f)
+                        val musicYield = Coexist.musicCoverOn ||
+                            Coexist.isCoverActiveRaw() ||
+                            com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.isMusicYielded()
+                        if (!musicYield) {
+                            runCatching {
+                                com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.onEnterAod(black ?: 1f)
+                            }
+                            log(
+                                "Infinity 在跑 ⇒ 拦下 doWallpaperBlackAnim（不压黑，" +
+                                    "black=${"%.2f".format(black ?: 1f)}）",
+                            )
+                            return null
                         }
                         log(
-                            "Infinity 在跑 ⇒ 拦下 doWallpaperBlackAnim（不压黑，" +
-                                "black=${"%.2f".format(black ?: 1f)}）",
+                            "Infinity 音乐锁屏让路中 ⇒ 放行原生 doWallpaperBlackAnim" +
+                                "（black=${"%.2f".format(black ?: 1f)}）",
                         )
-                        return null
                     }
                     if (show == false && com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.isRunning()) {
-                        runCatching {
-                            com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.onEnterAod(black ?: 1f)
+                        val musicYield = Coexist.musicCoverOn ||
+                            Coexist.isCoverActiveRaw() ||
+                            com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.isMusicYielded()
+                        if (!musicYield) {
+                            runCatching {
+                                com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.onEnterAod(black ?: 1f)
+                            }
+                            log(
+                                "Alive动态壁纸在跑 ⇒ 拦下 doWallpaperBlackAnim（不压黑，" +
+                                    "black=${"%.2f".format(black ?: 1f)}）",
+                            )
+                            return null
                         }
                         log(
-                            "Alive动态壁纸在跑 ⇒ 拦下 doWallpaperBlackAnim（不压黑，" +
-                                "black=${"%.2f".format(black ?: 1f)}）",
+                            "Alive动态壁纸音乐锁屏让路中 ⇒ 放行原生 doWallpaperBlackAnim" +
+                                "（black=${"%.2f".format(black ?: 1f)}）",
                         )
-                        return null
                     }
                     val result = chain.proceed()
                     if (show == null || black == null) return result

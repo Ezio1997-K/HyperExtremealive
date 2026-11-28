@@ -329,6 +329,25 @@ internal object Coexist {
         return artOnFromBroadcast
     }
 
+    /**
+     * 读取 MC 原始封面激活态（不受 `keyguardVisible` 门控）。
+     *
+     * 按电源键息屏时，`doWallpaperBlackAnim` 通常比 `scrim=KEYGUARD` 早到 40~120ms；
+     * 供 Infinity / Alive动态壁纸的 AOD 钩子与渲染器提前识别音乐封面正在接管，避免半途
+     * 拦截原生息屏动画或压平 AOD 遮罩引发叠加动画与亮度闪动。
+     */
+    fun isCoverActiveRaw(): Boolean {
+        val f = fCoverMode
+        val m = mKeepsWallpaper
+        if (f != null && m != null) {
+            val ok = runCatching {
+                if (!f.getBoolean(null)) false else !(m.invoke(null) as Boolean)
+            }.getOrNull()
+            if (ok != null) return ok
+        }
+        return artOnFromBroadcast == true
+    }
+
     private fun apply(raw: Boolean?) {
         if (raw == true) {
             offRun?.let { handler.removeCallbacks(it) }

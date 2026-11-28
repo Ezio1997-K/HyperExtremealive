@@ -748,6 +748,7 @@ class HookEntry : XposedModule() {
                             aodOff = false
                             HookRuntime.log("INFINITY 息屏显示已开启 → 按属性恢复")
                         }
+                        // 音乐分支仅处理锁屏份可见性与淡变
                         if (Coexist.musicCoverOn) {
                             if (!musicYielded) {
                                 musicYielded = true
@@ -784,19 +785,24 @@ class HookEntry : XposedModule() {
                                     lastAodBrightness = aodBrightness
                                     lastStartAt = System.currentTimeMillis()
                                 }
-                            } else if (dark != lastDark ||
+                            }
+                        }
+                        // 对已运行的 Infinity 独立同步亮度等实时选项（不受音乐锁屏封面状态阻塞）
+                        if (lastVariant > 0 &&
+                            variant == lastVariant &&
+                            com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.isRunning() &&
+                            (dark != lastDark ||
                                 gesture != lastGesture ||
                                 gyro != lastGyro ||
-                                kotlin.math.abs(aodBrightness - lastAodBrightness) > 0.005f
-                            ) {
-                                lastDark = dark
-                                lastGesture = gesture
-                                lastGyro = gyro
-                                lastAodBrightness = aodBrightness
-                                com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.applyOptions(
-                                    dark, gesture, gyro, aodBrightness,
-                                )
-                            }
+                                kotlin.math.abs(aodBrightness - lastAodBrightness) > 0.005f)
+                        ) {
+                            lastDark = dark
+                            lastGesture = gesture
+                            lastGyro = gyro
+                            lastAodBrightness = aodBrightness
+                            com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.applyOptions(
+                                dark, gesture, gyro, aodBrightness,
+                            )
                         }
                     }
                 } catch (t: Throwable) {

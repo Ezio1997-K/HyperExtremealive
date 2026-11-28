@@ -60,7 +60,14 @@ internal class InfinityAodExposure : AutoCloseable {
         GLES30.glUseProgram(0)
     }
 
-    private fun ensureResources(width: Int, height: Int): Boolean {
+    internal fun onResize(width: Int, height: Int) {
+        if (failed || width <= 0 || height <= 0) return
+        if (program != 0 || fbo != 0 || tex != 0) {
+            ensureResources(width, height)
+        }
+    }
+
+    internal fun ensureResources(width: Int, height: Int): Boolean {
         if (program == 0) {
             val prog = linkProgram(VERT_SRC, FRAG_SRC)
             if (prog == 0) {

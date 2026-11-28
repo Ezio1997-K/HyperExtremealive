@@ -140,10 +140,11 @@ internal fun InfinityWallpaperDetail(state: MaskUiState) {
     fun effectiveAodBright(): Float = if (aodBrightnessOn) aodBrightness else 0f
 
     fun pushLiveOptions() {
-        if (activeVariant > 0) {
-            InfinityFlag.push(
-                active = true,
-                variant = activeVariant,
+        val expected = activeVariant
+        if (expected > 0) {
+            InfinityFlag.pushOptionsIfActive(
+                ctx = ctx,
+                expectedVariant = expected,
                 dark = darkMode,
                 gesture = gestureEnabled,
                 gyro = gyroEnabled,

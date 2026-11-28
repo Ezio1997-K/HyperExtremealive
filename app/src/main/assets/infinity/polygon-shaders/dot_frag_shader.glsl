@@ -12,7 +12,7 @@ void main()
     float r = sqrt(r2);
 
     float core = exp(-r2 * 24.0);
-    float halo = smoothstep(0.5, 0.0, r);
+    float halo = 1.0 - smoothstep(0.0, 0.5, r);
     halo = halo * halo * 0.42;
 
     float rays = 0.0;
@@ -21,7 +21,7 @@ void main()
         float ay = abs(p.y);
         float hRay = exp(-ay * 32.0) * exp(-ax * 7.5);
         float vRay = exp(-ax * 32.0) * exp(-ay * 7.5);
-        rays = (hRay + vRay) * 0.24 * vSparkle * smoothstep(0.5, 0.08, r);
+        rays = (hRay + vRay) * 0.24 * vSparkle * (1.0 - smoothstep(0.08, 0.5, r));
     }
 
     float intensity = clamp(core + halo + rays, 0.0, 1.0);
