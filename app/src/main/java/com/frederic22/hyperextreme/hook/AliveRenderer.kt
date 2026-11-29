@@ -103,6 +103,12 @@ internal object AliveRenderer {
      */
     private val CROSS_MS: Long get() = AliveGlCore.blendDuration(4)
 
+    /** 直纹/曲纹全屏平滑渐进浮现时长（cubic-bezier(0.23, 0.09, 0.16, 1.0)）。 */
+    private const val TEX_FLUTED_EMERGE_MS = 850L
+
+    /** 磨砂玻璃云雾溶解与微晶浮现时长（Linear 线性渐进）。 */
+    private const val TEX_FROSTED_EMERGE_MS = 1500L
+
     /**
      * 景深主体在 AOD 两端的渐变**进度**（占缩放行程的比例，用户 2026-11-08 最终口径）。
      *
@@ -291,12 +297,233 @@ internal object AliveRenderer {
     private var aodPhotoTex = 0
 
     /**
-     * 锁屏图与桌面图是不是**同一份内容**。
+     * 锁屏图与桌面图是不是**同一份内容**（同时考虑底图与背景纹理作用域）。
      *
      * 相同 ⇒ 锁屏↔桌面直接落值（没有视觉变化，别白跑转场）；
-     * 不同 ⇒ 解锁时跑 [CROSS_MS] 的交叉淡入淡出。
+     * 不同 ⇒ 解锁时跑 [CROSS_MS] 的交叉淡入淡出（或仅桌面纹理浮现）。
      */
     private var sameLayer = true
+
+    /** 是否有独立桌面图（`deskBmp != null`）；与 [texStyle]/[texScope] 共同决定 [sameLayer]。 */
+    private var hasSeparateDeskBmp = false
+
+    /** 背景纹理样式（0 无 / 1 直纹玻璃 / 2 曲纹玻璃 / 3 磨砂玻璃）。 */
+    private var texStyle = AliveStore.TEX_STYLE_NONE
+
+    /** 背景纹理作用域（0 仅桌面 / 1 仅锁屏 / 2 全局）。 */
+    private var texScope = AliveStore.TEX_SCOPE_GLOBAL
+
+    /** 单层纹理插值轨道（支持中途被打断后原地冻结或从当前值平滑续跑/退散）。 */
+    private class TexTrack {
+        var value = 0f
+        var from = 0f
+        var to = 0f
+        var start = 0L
+        var dur = 0L
+        var linear = false
+
+        val animating: Boolean get() = dur > 0L
+        val visible: Boolean get() = value > 0.001f
+
+        fun snap(v: Float) {
+            value = v
+            from = v
+            to = v
+            dur = 0L
+        }
+
+        /** 立即停止动画并冻结当前实时进度。 */
+        fun freeze() {
+            from = value
+            to = value
+            dur = 0L
+        }
+
+        fun animateTo(target: Float, durMs: Long, now: Long, useLinear: Boolean): Boolean {
+            if (abs(value - target) < 0.001f || durMs <= 0L) {
+                snap(target)
+                return false
+            }
+            from = value
+            to = target
+            start = now
+            dur = durMs
+            linear = useLinear
+            return true
+        }
+
+        fun advance(now: Long): Boolean {
+            if (dur <= 0L) return false
+            val raw = ((now - start).toFloat() / dur).coerceIn(0f, 1f)
+            val e = if (linear) raw else AliveGlCore.TEX_CURVE.at(raw)
+            value = from + (to - from) * e
+            if (raw >= 1f) {
+                value = to
+                dur = 0L
+            }
+            return true
+        }
+    }
+
+    /** 锁屏层与桌面层各自的背景纹理进度轨道。 */
+    private val texLock = TexTrack()
+    private val texDesk = TexTrack()
+
+    /** 磨砂云雾遮罩随机偏置：仅在彻底归零（进入 AOD 稳态或解锁淡出结束）后刷新，绝不在可见态跳变。 */
+    private val texRand = java.util.Random()
+    private var texMaskOffX = 0f
+    private var texMaskOffY = 0f
+
+    /** 等待展开结束后再浮现纹理的目标态：0 无 / 1 锁屏 / 2 桌面。 */
+    private var pendingTexEmergeMode = 0
+
+    /** 进 AOD 时冻结了实时纹理进度，待 AOD 缩球/合拢完全结束进入息屏稳态后再静默归零并刷新云雾偏置。 */
+    private var pendingAodTexClear = false
+
+    private fun lockHasTex(): Boolean =
+        texStyle != AliveStore.TEX_STYLE_NONE &&
+            (texScope == AliveStore.TEX_SCOPE_LOCK || texScope == AliveStore.TEX_SCOPE_GLOBAL)
+
+    private fun deskHasTex(): Boolean =
+        texStyle != AliveStore.TEX_STYLE_NONE &&
+            (texScope == AliveStore.TEX_SCOPE_DESKTOP || texScope == AliveStore.TEX_SCOPE_GLOBAL)
+
+    private fun texAnimating(): Boolean = texLock.animating || texDesk.animating
+
+    private fun texUseLinear(): Boolean = texStyle == AliveStore.TEX_STYLE_FROSTED
+
+    private fun emergeDurMs(): Long =
+        if (texStyle == AliveStore.TEX_STYLE_FROSTED) TEX_FROSTED_EMERGE_MS else TEX_FLUTED_EMERGE_MS
+
+    private fun refreshTexMaskOffset() {
+        texMaskOffX = texRand.nextFloat() * 100f
+        texMaskOffY = texRand.nextFloat() * 100f
+    }
+
+    private fun recomputeSameLayer() {
+        val texDiffers = texStyle != AliveStore.TEX_STYLE_NONE &&
+            texScope != AliveStore.TEX_SCOPE_GLOBAL
+        sameLayer = !hasSeparateDeskBmp && !texDiffers
+    }
+
+    private fun snapTex(lockP: Float, deskP: Float) {
+        texLock.snap(lockP)
+        texDesk.snap(deskP)
+        pendingTexEmergeMode = 0
+        pendingAodTexClear = false
+    }
+
+    private fun emergeLockTex(now: Long = SystemClock.elapsedRealtime()) {
+        pendingAodTexClear = false
+        if (texLock.animateTo(1f, emergeDurMs(), now, texUseLinear())) {
+            dirty = true
+            scheduleFrame()
+        }
+    }
+
+    private fun emergeDeskTex(now: Long = SystemClock.elapsedRealtime()) {
+        pendingAodTexClear = false
+        if (texDesk.animateTo(1f, emergeDurMs(), now, texUseLinear())) {
+            dirty = true
+            scheduleFrame()
+        }
+    }
+
+    private fun fadeLockTexOut(durMs: Long, now: Long = SystemClock.elapsedRealtime()) {
+        pendingAodTexClear = false
+        if (texLock.animateTo(0f, durMs, now, texUseLinear())) {
+            dirty = true
+            scheduleFrame()
+        }
+    }
+
+    /** 进 AOD 打断：立即停止纹理动画并原地冻结当前实时进度（不阻塞、不倒放、不刷新云雾偏置）。 */
+    private fun freezeTexForAod() {
+        pendingTexEmergeMode = 0
+        texLock.freeze()
+        texDesk.freeze()
+        pendingAodTexClear = texLock.visible || texDesk.visible
+    }
+
+    /** AOD 缩球/合拢完全结束进入息屏稳态后，静默将冻结的纹理进度归零并刷新下一次云雾偏置。 */
+    private fun maybeClearFrozenTexInAod() {
+        if (!pendingAodTexClear) return
+        if (!aodActive || mode != 0) {
+            pendingAodTexClear = false
+            return
+        }
+        val maskDone = !isMaskStyle() || (!AliveLiuguang.isRunning() && !AliveLiuguang.isHolding())
+        val aodSettled = !animating && ratioDur == 0L && ratio[0] >= 0.9999f && maskDone
+        if (!aodSettled) return
+        pendingAodTexClear = false
+        texLock.snap(0f)
+        texDesk.snap(0f)
+        refreshTexMaskOffset()
+    }
+
+    /** 全局作用域锁屏中途解锁：不重置、不刷新云雾偏置，从当前实时进度按剩余时长顺滑补完至 1.0。 */
+    private fun continueGlobalTexOnUnlock(now: Long = SystemClock.elapsedRealtime()) {
+        pendingTexEmergeMode = 0
+        pendingAodTexClear = false
+        if (texLock.value < 0.999f) {
+            val remain = ((1f - texLock.value) * emergeDurMs()).toLong().coerceAtLeast(120L)
+            val lin = texUseLinear()
+            texDesk.snap(texLock.value)
+            val a = texLock.animateTo(1f, remain, now, lin)
+            val b = texDesk.animateTo(1f, remain, now, lin)
+            if (a || b) {
+                dirty = true
+                scheduleFrame()
+            }
+        } else {
+            snapTex(1f, 1f)
+        }
+    }
+
+    private fun maybeTriggerPendingTexEmerge(now: Long) {
+        val pending = pendingTexEmergeMode
+        if (pending == 0) return
+        if (aodActive || mode == 0 || unlocking) return
+        val maskDone = !isMaskStyle() || (!AliveLiuguang.isRunning() && !AliveLiuguang.isHolding())
+        val expansionDone = !animating && ratioDur == 0L && ratio[0] <= 0.0001f && maskDone
+        if (!expansionDone) return
+        pendingTexEmergeMode = 0
+        if (pending == 1 && mode == 1 && lockHasTex()) {
+            emergeLockTex(now)
+            if (texScope == AliveStore.TEX_SCOPE_GLOBAL && deskHasTex()) {
+                emergeDeskTex(now)
+            }
+        } else if (pending == 2 && mode == 2 && deskHasTex()) {
+            emergeDeskTex(now)
+        }
+    }
+
+    /** 运行中热更新背景纹理样式与作用域（不重启 EGL、不重解位图）。 */
+    fun updateTexture(newStyle: Int, newScope: Int) {
+        handler?.post {
+            if (runningKey == null) return@post
+            val s = newStyle.coerceIn(AliveStore.TEX_STYLE_NONE, AliveStore.TEX_STYLE_MAX)
+            val sc = newScope.coerceIn(AliveStore.TEX_SCOPE_DESKTOP, AliveStore.TEX_SCOPE_GLOBAL)
+            if (texStyle == s && texScope == sc) return@post
+            texStyle = s
+            texScope = sc
+            recomputeSameLayer()
+            if (aodActive || mode == 0) {
+                snapTex(0f, 0f)
+            } else if (showingDesktop || mode == 2) {
+                snapTex(if (lockHasTex()) 1f else 0f, if (deskHasTex()) 1f else 0f)
+            } else {
+                val initDesk = if (texScope == AliveStore.TEX_SCOPE_GLOBAL && deskHasTex()) 1f else 0f
+                snapTex(if (lockHasTex()) 1f else 0f, initDesk)
+            }
+            dirty = true
+            drawEveryMount()
+            if (showingDesktop && !aodActive && mode == 2) {
+                prepareLockForAod()
+            }
+            HookRuntime.log("$TAG 背景纹理已热更新：style=$texStyle scope=$texScope same=$sameLayer")
+        }
+    }
 
     private var quad: FloatBuffer? = null
     private var quadScaled: FloatBuffer? = null
@@ -501,8 +728,14 @@ internal object AliveRenderer {
         screenW = dm.widthPixels
         screenH = dm.heightPixels
         expandedScale = AliveGlCore.expandedScale(screenW, screenH)
-        // 息屏样式：走属性（SystemUI 进程读不到模块私有目录的 meta.json）
+        // 息屏样式与背景纹理：走属性（SystemUI 进程读不到模块私有目录的 meta.json）
         aodStyle = HookRuntime.systemProperty(AliveFlag.PROP_STYLE)?.toIntOrNull() ?: 0
+        texStyle = HookRuntime.systemProperty(AliveFlag.PROP_TEX_STYLE)?.trim()?.toIntOrNull()
+            ?.coerceIn(AliveStore.TEX_STYLE_NONE, AliveStore.TEX_STYLE_MAX)
+            ?: AliveStore.TEX_STYLE_NONE
+        texScope = HookRuntime.systemProperty(AliveFlag.PROP_TEX_SCOPE)?.trim()?.toIntOrNull()
+            ?.coerceIn(AliveStore.TEX_SCOPE_DESKTOP, AliveStore.TEX_SCOPE_GLOBAL)
+            ?: AliveStore.TEX_SCOPE_GLOBAL
         AliveMaskFrames.attach(openModuleAssets(ctx))
         AliveLiuguang.setAspect(screenH.toFloat() / screenW)
         val maskSpec = AliveStyleSpec.maskOf(aodStyle)
@@ -529,7 +762,8 @@ internal object AliveRenderer {
         check(lockBmp != null) { "锁屏图读不出来（key=$key）" }
         photoAspect = lockBmp.width.toFloat() / lockBmp.height
         val deskBmp = loadBitmap(ctx, key, "desk", screenW * 2)
-        sameLayer = deskBmp == null
+        hasSeparateDeskBmp = deskBmp != null
+        recomputeSameLayer()
         if (deskBmp != null) {
             deskAspect = deskBmp.width.toFloat() / deskBmp.height
         } else {
@@ -652,6 +886,14 @@ internal object AliveRenderer {
         showingDesktop = readShowingDesktop(ctx)
         deskShown = showingDesktop
         mode = if (showingDesktop) 2 else 1
+        val initLockTex = if (lockHasTex()) 1f else 0f
+        val initDeskTex = when {
+            !deskHasTex() -> 0f
+            showingDesktop -> 1f
+            texScope == AliveStore.TEX_SCOPE_GLOBAL -> 1f
+            else -> 0f
+        }
+        snapTex(initLockTex, initDeskTex)
         AliveGlCore.stateFor(mode, expandedScale).copyInto(lens)
         // 桌面份的固定参数（永远按桌面稳态画，见 deskState 的注释）
         AliveGlCore.stateFor(2, expandedScale).copyInto(deskState)
@@ -881,12 +1123,14 @@ internal object AliveRenderer {
             val dtSec = if (lastTickAt == 0L) 0f else (now - lastTickAt) / 1000f
             lastTickAt = now
             advance(dtSec, now)
-            if (dirty || animating || (aodActive && mode == 0 && lens.speed > 0.001f) ||
+            if (dirty || animating || texAnimating() || (aodActive && mode == 0 && lens.speed > 0.001f) ||
                 AliveLiuguang.isHolding()
             ) {
                 drawAllFrames()
                 dirty = false
             }
+            maybeTriggerPendingTexEmerge(now)
+            maybeClearFrozenTexInAod()
             if (keepTicking()) scheduleFrame()
         } catch (t: Throwable) {
             HookRuntime.log("$TAG 帧循环异常：${t.javaClass.simpleName}: ${t.message}")
@@ -906,7 +1150,7 @@ internal object AliveRenderer {
         if (framePosted) return
         val c = choreographer ?: return
         val delay = when {
-            animating || ratioDur > 0L || fadeTick != null -> 0L
+            animating || ratioDur > 0L || fadeTick != null || texAnimating() -> 0L
             // 留光的遮罩卡住（解码没跟上）：逐个 vsync 重试，别停笔
             AliveLiuguang.isHolding() -> 0L
             aodActive && mode == 0 && lens.speed > 0.001f -> AOD_FRAME_MS
@@ -922,6 +1166,7 @@ internal object AliveRenderer {
         if (animating) return true
         if (ratioDur > 0L) return true
         if (fadeTick != null) return true
+        if (texAnimating()) return true
         // 留光（2026-11-09）：AOD 稳态是一张**静止相片**，没有自转 ⇒ 停笔。
         // 只有进出场那 0.5s 需要每 vsync 一帧。这是它比球省电的地方。
         // ⚠️ 遮罩卡住（[AliveLiuguang.isHolding]）时必须继续排帧重试。
@@ -1072,6 +1317,26 @@ internal object AliveRenderer {
             while (lens.angle > 180f) lens.angle -= 360f
             dirty = true
         }
+        // 背景纹理双路动画进度（直纹/曲纹用 TEX_CURVE，磨砂用 Linear）
+        val wasTexAnim = texAnimating()
+        val wasDeskAnim = texDesk.animating
+        if (texLock.advance(now)) dirty = true
+        if (texDesk.advance(now)) dirty = true
+        if (wasTexAnim && !texAnimating()) {
+            // 仅在彻底收起归零（双层全不可见）后刷新磨砂云雾随机偏置，杜绝可见态跳变
+            if (!texLock.visible && !texDesk.visible) {
+                refreshTexMaskOffset()
+            }
+        }
+        if (wasDeskAnim && !texDesk.animating && showingDesktop && !aodActive && mode == 2) {
+            handler?.post {
+                if (runningKey != null && showingDesktop && !aodActive && mode == 2 && !texAnimating()) {
+                    prepareLockForAod()
+                }
+            }
+        }
+        maybeTriggerPendingTexEmerge(now)
+        maybeClearFrozenTexInAod()
     }
 
     // 字段读写（下标顺序与 LensState 一致，避免十次反射式 when 分散在各处）
@@ -1200,6 +1465,23 @@ internal object AliveRenderer {
             ratioDur = 0L
             ratioEase = false
             animating = false
+        }
+        // 背景纹理三态衔接：AOD 展开期间恒为 0，展开结束后由 maybeTriggerPendingTexEmerge 触发浮现
+        if (prevMode == 0 && next == 1) {
+            if (animate) {
+                snapTex(0f, 0f)
+                if (lockHasTex()) pendingTexEmergeMode = 1
+            } else {
+                val initDesk = if (texScope == AliveStore.TEX_SCOPE_GLOBAL && deskHasTex()) 1f else 0f
+                snapTex(if (lockHasTex()) 1f else 0f, initDesk)
+            }
+        } else if (prevMode == 0 && next == 2) {
+            if (animate) {
+                snapTex(0f, 0f)
+                if (deskHasTex()) pendingTexEmergeMode = 2
+            } else {
+                snapTex(if (lockHasTex()) 1f else 0f, if (deskHasTex()) 1f else 0f)
+            }
         }
         dirty = true
         HookRuntime.log(
@@ -1401,6 +1683,8 @@ internal object AliveRenderer {
         }
 
         // ④ 重画
+        val backDeskTex = if (texScope == AliveStore.TEX_SCOPE_GLOBAL && deskHasTex()) 1f else 0f
+        snapTex(if (lockHasTex()) 1f else 0f, backDeskTex)
         dirty = true
         forceDraw()
         scheduleFrame()
@@ -1428,6 +1712,7 @@ internal object AliveRenderer {
         ratio[0] = 0f; ratio[1] = 0f; ratio[2] = 1f
         ratioDur = 0L; animDur = 0L
         if (isMaskStyle()) AliveLiuguang.snapTo(false, desktop = true)
+        snapTex(if (lockHasTex()) 1f else 0f, if (deskHasTex()) 1f else 0f)
         showingDesktop = true
         deskShown = true
         fadeDoneAt = SystemClock.elapsedRealtime()
@@ -1517,6 +1802,9 @@ internal object AliveRenderer {
         HookRuntime.log(
             "$TAG AOD 进入（不压暗，dim=1.00，从=${if (fromDesktop) "桌面 tr=3" else "锁屏 tr=1"}）",
         )
+        // 进 AOD 打断：立即停止纹理动画并原地冻结当前实时进度（不阻塞、不倒放、不刷新云雾偏置），
+        // 待 AOD 缩球/合拢完全结束进入息屏稳态后再静默归零并刷新下一次偏置。
+        freezeTexForAod()
         changeMode(0, animate = true)
         dirty = true
         aodDiagLogged = false
@@ -1537,6 +1825,12 @@ internal object AliveRenderer {
         val off = Runnable {
             if (runningKey != null && aodActive) {
                 mirrorToDesk = false
+                if (pendingAodTexClear) {
+                    pendingAodTexClear = false
+                    texLock.snap(0f)
+                    texDesk.snap(0f)
+                    refreshTexMaskOffset()
+                }
                 // ⚠️ **不收桌面份 alpha**（2026-11-16，用户报「桌面到 AOD 偶发闪烁」）：
                 // `animDur` 是写死的 `blendDuration(2)`=1000ms，**不读系统动画时长**；
                 // 系统若此刻还没撤掉桌面 leash，alpha 一归 0 就直接露系统桌面壁纸。
@@ -1734,6 +2028,10 @@ internal object AliveRenderer {
                 crossFadeOnUnlock(h)
                 return@post
             }
+            // 单图 + 全局纹理：若锁屏浮现中途提前解锁，从当前双路进度无缝顺滑补完至 1.0（不重置、不闪烁）
+            if (texStyle != AliveStore.TEX_STYLE_NONE && texScope == AliveStore.TEX_SCOPE_GLOBAL) {
+                continueGlobalTexOnUnlock()
+            }
             if (sharedLeash) {
                 HookRuntime.log("$TAG 解锁淡出跳过（共用 leash）")
                 // ⚠️ 只对**留光**补改态（2026-11-09 用户要求「影响启航的改动先回退」）：
@@ -1908,9 +2206,11 @@ internal object AliveRenderer {
                         unlocking = false
                         // 桌面态：锁屏份也备好（进 AOD 时系统随时可能显示锁屏 leash）
                         prepareLockForAod()
+                        if (deskHasTex()) emergeDeskTex()
                     }
                 } else {
                     unlocking = false
+                    if (deskHasTex()) emergeDeskTex()
                 }
                 HookRuntime.log("$TAG 解锁完成（AOD→桌面·改道，mode=$mode）")
             }, remain)
@@ -1967,13 +2267,15 @@ internal object AliveRenderer {
                     fadeDoneAt = SystemClock.elapsedRealtime()
                     if (sharedLeash) {
                         unlocking = false
+                        if (deskHasTex()) emergeDeskTex()
                     } else {
                         swapToDesktopLayer(h) {
-                        mirrorToDesk = false
-                        unlocking = false
-                        // 桌面态：锁屏份也备好（进 AOD 时系统随时可能显示锁屏 leash）
-                        prepareLockForAod()
-                    }
+                            mirrorToDesk = false
+                            unlocking = false
+                            // 桌面态：锁屏份也备好（进 AOD 时系统随时可能显示锁屏 leash）
+                            prepareLockForAod()
+                            if (deskHasTex()) emergeDeskTex()
+                        }
                     }
                 } else {
                     if (!sharedLeash) applyAlphaBoth(0f, 1f)
@@ -1986,10 +2288,35 @@ internal object AliveRenderer {
                     unlocking = false
                     // 桌面态：锁屏份也备好（进 AOD 时系统随时可能显示锁屏 leash）
                     prepareLockForAod()
+                    if (deskHasTex()) emergeDeskTex()
                 }
                 HookRuntime.log("$TAG 解锁完成（AOD→桌面，换层到桌面份，mode=$mode）")
             }, switchMs)
             return
+        }
+
+        // 锁屏 → 桌面：按纹理作用域协同驱动锁屏/桌面纹理过渡
+        pendingTexEmergeMode = 0
+        var triggerDeskEmergeAfterCross = false
+        var crossDurMs = CROSS_MS
+        if (texStyle != AliveStore.TEX_STYLE_NONE) {
+            when (texScope) {
+                AliveStore.TEX_SCOPE_DESKTOP -> {
+                    // 仅桌面：锁屏恒 0，等桌面底图展开/交叉结束后再播放桌面纹理浮现
+                    snapTex(0f, 0f)
+                    triggerDeskEmergeAfterCross = true
+                    if (!hasSeparateDeskBmp) crossDurMs = 0L
+                }
+                AliveStore.TEX_SCOPE_LOCK -> {
+                    // 仅锁屏：锁屏纹理从当前双路进度经 CROSS_MS(500ms) 原地平滑消失至 0，桌面保持 0
+                    texDesk.snap(0f)
+                    fadeLockTexOut(CROSS_MS)
+                }
+                AliveStore.TEX_SCOPE_GLOBAL -> {
+                    // 全局（双图交叉路径）：无缝延续 1.0；若浮现中途提前解锁则从当前双路进度顺滑补完
+                    continueGlobalTexOnUnlock()
+                }
+            }
         }
 
         // 交叉期间不要跑 changeMode 那套 ratio 动画，由这里逐帧直接写
@@ -2004,8 +2331,12 @@ internal object AliveRenderer {
                     return
                 }
                 frames++
-                val t = ((SystemClock.elapsedRealtime() - started).toFloat() / CROSS_MS)
-                    .coerceIn(0f, 1f)
+                val t = if (crossDurMs <= 0L) {
+                    1f
+                } else {
+                    ((SystemClock.elapsedRealtime() - started).toFloat() / crossDurMs)
+                        .coerceIn(0f, 1f)
+                }
                 ratio[0] = 0f
                 ratio[1] = 1f - t
                 ratio[2] = t
@@ -2017,6 +2348,10 @@ internal object AliveRenderer {
                 }
                 fadeTick = null
                 fadeDoneAt = SystemClock.elapsedRealtime()
+                if (texStyle != AliveStore.TEX_STYLE_NONE && texScope == AliveStore.TEX_SCOPE_LOCK) {
+                    snapTex(0f, 0f)
+                    refreshTexMaskOffset()
+                }
                 // 换层：**留光「先设状态 + 画一帧，再换 alpha」；启航完全保持原样**
                 // （用户 2026-11-09：「影响启航的改动先回退」）。
                 if (isMaskStyle()) {
@@ -2029,13 +2364,19 @@ internal object AliveRenderer {
                     forceDraw()
                     if (sharedLeash) {
                         unlocking = false
+                        if (triggerDeskEmergeAfterCross && deskHasTex()) {
+                            emergeDeskTex()
+                        }
                     } else {
                         swapToDesktopLayer(h) {
-                        mirrorToDesk = false
-                        unlocking = false
-                        // 桌面态：锁屏份也备好（`swapToDesktopLayer` 刚把它压成 0）
-                        prepareLockForAod()
-                    }
+                            mirrorToDesk = false
+                            unlocking = false
+                            // 桌面态：锁屏份也备好（`swapToDesktopLayer` 刚把它压成 0）
+                            prepareLockForAod()
+                            if (triggerDeskEmergeAfterCross && deskHasTex()) {
+                                emergeDeskTex()
+                            }
+                        }
                     }
                 } else {
                     unlocking = false
@@ -2050,8 +2391,11 @@ internal object AliveRenderer {
                     forceDraw()
                     // 桌面态：锁屏份也备好（进 AOD 时系统随时可能显示锁屏 leash）
                     prepareLockForAod()
+                    if (triggerDeskEmergeAfterCross && deskHasTex()) {
+                        emergeDeskTex()
+                    }
                 }
-                HookRuntime.log("$TAG 解锁交叉完成（${CROSS_MS}ms / $frames 帧，换层到桌面份）")
+                HookRuntime.log("$TAG 解锁交叉完成（${crossDurMs}ms / $frames 帧，换层到桌面份）")
             }
         }
         fadeTick = r
@@ -2935,6 +3279,16 @@ internal object AliveRenderer {
         GLES20.glUniform1f(uBlend!!.at("uAodShape"), if (lgShape) 1f else 0f)
         GLES20.glUniform1f(uBlend!!.at("uAspect"), aspect)
         GLES20.glUniform1f(uBlend!!.at("uDim"), dim)
+        // 背景纹理 uniform（纯程序化静态壁纸玻璃，零外部贴图）
+        val texEnabled = texStyle != AliveStore.TEX_STYLE_NONE
+        val lockP = if (texEnabled) texLock.value else 0f
+        val deskP = if (texEnabled) texDesk.value else 0f
+        GLES20.glUniform1f(uBlend!!.at("uTexStyle"), texStyle.toFloat())
+        GLES20.glUniform1f(uBlend!!.at("uLockTexProg"), lockP)
+        GLES20.glUniform1f(uBlend!!.at("uDeskTexProg"), deskP)
+        GLES20.glUniform2f(uBlend!!.at("uTexMaskOffset"), texMaskOffX, texMaskOffY)
+        GLES20.glUniform1f(uBlend!!.at("uScreenW"), screenW.toFloat().coerceAtLeast(1f))
+        GLES20.glUniform1f(uBlend!!.at("uScreenH"), screenH.toFloat().coerceAtLeast(1f))
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         return true
     }
@@ -3476,6 +3830,7 @@ internal object AliveRenderer {
         runningScope = -1
         aodActive = false
         unlocking = false
+        snapTex(0f, 0f)
         fadeTick = null
         aodExitTick?.let { handler?.removeCallbacks(it) }
         aodExitTick = null

@@ -1,5 +1,7 @@
 package com.frederic22.hyperextreme.ui
 
+import android.graphics.RenderEffect as AndroidRenderEffect
+import android.graphics.RuntimeShader
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -8,6 +10,7 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.zIndex
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -85,6 +88,102 @@ private val ALIVE_SLOT_GAP = 12.dp
 
 /** 息屏样式的下拉选项（顺序与 [AliveStyleSpec.entries] / [AliveStore] 常量一致）。 */
 private val ALIVE_STYLE_LABELS = AliveStyleSpec.labels
+
+/** 背景纹理的四档选项（顺序与 [AliveStore.TEX_STYLE_NONE]..[AliveStore.TEX_STYLE_MAX] 一致）。 */
+private val ALIVE_TEX_STYLE_LABELS = listOf(
+    "无",
+    "直纹玻璃",
+    "曲纹玻璃",
+    "磨砂玻璃",
+)
+
+/** 纹理作用域三档选项（顺序与 [AliveStore.TEX_SCOPE_DESKTOP]..[AliveStore.TEX_SCOPE_GLOBAL] 一致）。 */
+private val ALIVE_TEX_SCOPE_LABELS = listOf(
+    "仅桌面",
+    "仅锁屏",
+    "全局",
+)
+
+/**
+ * 三态预览卡实时玻璃预览着色器（AGSL，minSdk 33 原生 `RuntimeShader`，与 `AliveGlCore.kt` 稳态公式同源）。
+ *
+ * - `uStyle == 1`：直纹玻璃（宽幅 0.04 柱面 + 非对称光学剖面 + 纯横向折射 0.03 + 轻 5-tap 柔化）
+ * - `uStyle == 2`：曲纹玻璃（0.05 柱面 + 6 周期正弦波浪 + 斜向微折射 + 轻 5-tap 柔化）
+ * - `uStyle == 3`：磨砂玻璃（纯程序化平滑微晶噪声 3 点有限差分梯度折射 + 轻 5-tap 柔化）
+ */
+private const val ALIVE_PREVIEW_GLASS_AGSL = """
+uniform shader uContent;
+uniform float2 uSize;
+uniform float uStyle;
+
+float texHash21(float2 p) {
+    float2 q = fract(p * float2(0.1031, 0.1030));
+    q += dot(q, q.yx + 33.33);
+    return fract((q.x + q.y) * q.x);
+}
+
+float texSmoothNoise(float2 p) {
+    float2 cell = floor(p);
+    float2 f = fract(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float n00 = texHash21(cell);
+    float n10 = texHash21(cell + float2(1.0, 0.0));
+    float n01 = texHash21(cell + float2(0.0, 1.0));
+    float n11 = texHash21(cell + float2(1.0, 1.0));
+    return mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
+}
+
+half3 sampleUv(float2 uv, float2 sz) {
+    float2 px = clamp(uv, float2(0.0), float2(1.0)) * max(sz - float2(1.0), float2(0.0)) + float2(0.5);
+    return uContent.eval(px).rgb;
+}
+
+half3 softBlur5(float2 uv, float2 rad, float2 sz) {
+    half3 acc = sampleUv(uv, sz) * 0.44;
+    acc += sampleUv(uv + float2( rad.x,  rad.y * 0.45), sz) * 0.14;
+    acc += sampleUv(uv + float2(-rad.x, -rad.y * 0.45), sz) * 0.14;
+    acc += sampleUv(uv + float2(-rad.x * 0.45,  rad.y), sz) * 0.14;
+    acc += sampleUv(uv + float2( rad.x * 0.45, -rad.y), sz) * 0.14;
+    return acc;
+}
+
+half4 main(float2 fragCoord) {
+    float2 sz = max(uSize, float2(1.0));
+    float2 uv = fragCoord / sz;
+    if (uStyle < 0.5) {
+        return uContent.eval(fragCoord);
+    }
+    float minDim = min(sz.x, sz.y);
+    if (uStyle < 2.5) {
+        bool curved = uStyle > 1.5;
+        float wave = curved ? (0.045 * sin(uv.y * 37.7)) : 0.0;
+        float ribWidth = curved ? 0.050 : 0.040;
+        float localX = fract(((uv.x - 0.5) - wave) / ribWidth + 0.5);
+        float lensCurve = localX * localX * localX;
+        float focus = curved ? 0.5 : 0.7;
+        float distF = abs(lensCurve - focus);
+        float g = (lensCurve < focus) ? (distF / focus) : (distF / (1.0 - focus));
+        float refractDir = (1.0 - sqrt(clamp(g, 0.0, 1.0))) * 2.0 - 1.0;
+        float ampX = 0.030;
+        float ampY = curved ? -0.007 : 0.0;
+        float2 ruv = clamp(uv + float2(refractDir * ampX, refractDir * ampY), float2(0.0), float2(1.0));
+        float blurPx = max(2.2 * (minDim / 1080.0), 0.75);
+        float2 blurRad = float2(blurPx / sz.x, blurPx / sz.y);
+        return half4(clamp(softBlur5(ruv, blurRad, sz), half3(0.0), half3(1.0)), 1.0);
+    }
+    float cellPx = max(2.6 * (minDim / 1080.0), 1.35);
+    float2 p = fragCoord / cellPx;
+    float stepCell = 1.0 / cellPx;
+    float h0 = texSmoothNoise(p);
+    float hx = texSmoothNoise(p - float2(stepCell, 0.0));
+    float hy = texSmoothNoise(p - float2(0.0, stepCell));
+    float2 grad = float2(hx - h0, hy - h0);
+    float2 ruv = clamp(uv + grad * 0.095, float2(0.0), float2(1.0));
+    float blurPx = max(2.4 * (minDim / 1080.0), 0.9);
+    float2 blurRad = float2(blurPx / sz.x, blurPx / sz.y);
+    return half4(clamp(softBlur5(ruv, blurRad, sz), half3(0.0), half3(1.0)), 1.0);
+}
+"""
 
 /** 「参数调整卡」的圆角（miuix 功能卡标准 16dp；图片槽位另有自己的口径，见 [AliveSlot]）。 */
 private val ALIVE_CARD_RADIUS = 16.dp
@@ -523,6 +622,25 @@ internal fun AliveGroupSheet(
                     ),
                     horizontalArrangement = Arrangement.spacedBy(ALIVE_SLOT_GAP),
                 ) {
+                // 顶部三态预览卡按作用域实时叠加背景纹理（AOD 永不叠加；锁屏：仅锁屏/全局；桌面：仅桌面/全局）
+                val previewTexStyle = (g?.texStyle ?: AliveStore.TEX_STYLE_NONE)
+                    .coerceIn(AliveStore.TEX_STYLE_NONE, ALIVE_TEX_STYLE_LABELS.lastIndex)
+                val previewTexScope = (g?.texScope ?: AliveStore.TEX_SCOPE_GLOBAL)
+                    .coerceIn(AliveStore.TEX_SCOPE_DESKTOP, ALIVE_TEX_SCOPE_LABELS.lastIndex)
+                val lockPreviewTex = if (previewTexStyle > AliveStore.TEX_STYLE_NONE &&
+                    (previewTexScope == AliveStore.TEX_SCOPE_LOCK || previewTexScope == AliveStore.TEX_SCOPE_GLOBAL)
+                ) {
+                    previewTexStyle
+                } else {
+                    AliveStore.TEX_STYLE_NONE
+                }
+                val deskPreviewTex = if (previewTexStyle > AliveStore.TEX_STYLE_NONE &&
+                    (previewTexScope == AliveStore.TEX_SCOPE_DESKTOP || previewTexScope == AliveStore.TEX_SCOPE_GLOBAL)
+                ) {
+                    previewTexStyle
+                } else {
+                    AliveStore.TEX_STYLE_NONE
+                }
                 // AOD：默认是「算出来的预览」、不可点；
                 // 只有「留光 + 关『AOD 与锁屏一致』」才允许给 AOD 单独选图
                 val aodPickable = g?.aodPickable == true
@@ -536,6 +654,7 @@ internal fun AliveGroupSheet(
                     busy = generating && aodBmp == null,
                     width = slotW,
                     height = slotH,
+                    texStyle = AliveStore.TEX_STYLE_NONE,
                     // 自己选的图才给删（删完回到「新建」态）；跟随锁屏时这张是生成物，不给删
                     onRemove = if (aodPickable && g?.aodSrc != null) {
                         ({ removeSlot(AliveStore.Slot.AOD) })
@@ -556,6 +675,7 @@ internal fun AliveGroupSheet(
                     enabled = idle,
                     width = slotW,
                     height = slotH,
+                    texStyle = lockPreviewTex,
                     onRemove = if (lockBmp != null) ({ removeSlot(AliveStore.Slot.LOCK) }) else null,
                     onClick = {
                         haptic()
@@ -571,6 +691,7 @@ internal fun AliveGroupSheet(
                     enabled = idle && g?.followLock != true,
                     width = slotW,
                     height = slotH,
+                    texStyle = deskPreviewTex,
                     // 开「一致」时桌面显示的是锁屏那张，删除钮属于锁屏卡
                     onRemove = if (deskBmp != null && g?.followLock != true) {
                         ({ removeSlot(AliveStore.Slot.DESKTOP) })
@@ -757,6 +878,36 @@ internal fun AliveGroupSheet(
                         )
                     }
                 }
+
+                // ④ 背景纹理（4 档静态壁纸玻璃：无 / 直纹 / 曲纹 / 磨砂）
+                val curTexStyle = (g?.texStyle ?: AliveStore.TEX_STYLE_NONE)
+                    .coerceIn(AliveStore.TEX_STYLE_NONE, ALIVE_TEX_STYLE_LABELS.lastIndex)
+                val curTexScope = (g?.texScope ?: AliveStore.TEX_SCOPE_GLOBAL)
+                    .coerceIn(AliveStore.TEX_SCOPE_DESKTOP, ALIVE_TEX_SCOPE_LABELS.lastIndex)
+                AliveOptionRow(
+                    title = "背景纹理",
+                    options = ALIVE_TEX_STYLE_LABELS,
+                    selectedIndex = curTexStyle,
+                    enabled = idle,
+                    onSelect = { index ->
+                        val d = draft ?: return@AliveOptionRow
+                        working = d.setTexStyle(index)
+                    },
+                )
+
+                // ⑤ 纹理作用域（仅桌面 / 仅锁屏 / 全局，选择非「无」纹理时展示）
+                if (curTexStyle != AliveStore.TEX_STYLE_NONE) {
+                    AliveOptionRow(
+                        title = "纹理作用域",
+                        options = ALIVE_TEX_SCOPE_LABELS,
+                        selectedIndex = curTexScope,
+                        enabled = idle,
+                        onSelect = { index ->
+                            val d = draft ?: return@AliveOptionRow
+                            working = d.setTexScope(index)
+                        },
+                    )
+                }
             }
 
             // ── 景深按钮（照光栅：常规底 + 彩色字，各占一半）──
@@ -917,6 +1068,93 @@ private fun AliveStyleRow(
 }
 
 /**
+ * 浮页内纯文本下拉选项行（与 [AliveStyleRow] 同一 `AppGlassDialog` 骨架，不带左侧预览图）。
+ */
+@Composable
+private fun AliveOptionRow(
+    title: String,
+    options: List<String>,
+    selectedIndex: Int,
+    enabled: Boolean,
+    onSelect: (Int) -> Unit,
+) {
+    var pickerOpen by remember { mutableStateOf(false) }
+    val haptic = rememberClickHaptic()
+    val actionColor = MiuixTheme.colorScheme.onSurfaceVariantActions
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled) {
+                haptic()
+                pickerOpen = true
+            }
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            style = MiuixTheme.textStyles.headline1,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = options.getOrElse(selectedIndex) { "" },
+            fontSize = MiuixTheme.textStyles.body2.fontSize,
+            color = if (enabled) actionColor else actionColor.copy(alpha = 0.4f),
+            modifier = Modifier.padding(end = 8.dp),
+        )
+        DropdownArrowEndAction(
+            actionColor = if (enabled) actionColor else actionColor.copy(alpha = 0.4f),
+        )
+    }
+
+    AppGlassDialog(
+        title = title,
+        show = pickerOpen,
+        onDismissRequest = { pickerOpen = false },
+    ) {
+        val dismissState = LocalDismissState.current
+        val primary = MiuixTheme.colorScheme.primary
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+        ) {
+            options.forEachIndexed { index, label ->
+                val selected = index == selectedIndex
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            haptic()
+                            onSelect(index)
+                            pickerOpen = false
+                            dismissState?.invoke()
+                        }
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = label,
+                        style = MiuixTheme.textStyles.main,
+                        color = if (selected) primary else Color.Unspecified,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (selected) {
+                        Text(
+                            text = "✓",
+                            style = MiuixTheme.textStyles.main,
+                            color = primary,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
  * 一个槽位：有图显示封面，没图显示「新建」卡；卡片下方 8dp 是标题。
  *
  * 与光栅的 `SlotCard` 的区别：**没有选中描边、没有删除钮、没有拖拽** ——
@@ -939,6 +1177,8 @@ private fun AliveSlot(
     width: Dp,
     height: Dp,
     busy: Boolean = false,
+    /** 当前槽位叠加的实时背景纹理样式（0 无 / 1 直纹 / 2 曲纹 / 3 磨砂）；AOD 固定 0。 */
+    texStyle: Int = AliveStore.TEX_STYLE_NONE,
     /** 有图时右上角出现删除钮（照光栅 `PickCard` 的 `RemoveBadge`）；null = 这个槽不能删。 */
     onRemove: (() -> Unit)? = null,
     onClick: () -> Unit,
@@ -948,11 +1188,29 @@ private fun AliveSlot(
     // 不是固定 16dp：卡片是「缩小的一屏」，换台圆角不同的设备必须跟着走。
     val slotDensity = LocalDensity.current
     val screen = rememberScreenSizePx()
+    val slotWpx = with(slotDensity) { width.toPx() }
+    val slotHpx = with(slotDensity) { height.toPx() }
     val slotRadiusPx = rememberCardRadiusPx(
-        with(slotDensity) { width.toPx() },
+        slotWpx,
         screen.width.toFloat(),
     )
     val slotRadius: Dp = with(slotDensity) { slotRadiusPx.toDp() }
+    // 原生 AGSL RuntimeShader 实时纹理预览（仅作用于内层 Image，不影响圆角描边与右上角删除钮）
+    val previewEffect = remember(texStyle, slotWpx, slotHpx) {
+        if (texStyle <= AliveStore.TEX_STYLE_NONE || slotWpx <= 1f || slotHpx <= 1f) {
+            null
+        } else {
+            runCatching {
+                val shader = RuntimeShader(ALIVE_PREVIEW_GLASS_AGSL).apply {
+                    setFloatUniform("uSize", slotWpx, slotHpx)
+                    setFloatUniform("uStyle", texStyle.toFloat())
+                }
+                AndroidRenderEffect
+                    .createRuntimeShaderEffect(shader, "uContent")
+                    .asComposeRenderEffect()
+            }.getOrNull()
+        }
+    }
     // 徽标淡出（点击后 150ms 才真的清数据，让缩放/淡出播完 —— 与光栅同一条动画）
     var removing by remember(bitmap) { mutableStateOf(false) }
     val badge by androidx.compose.animation.core.animateFloatAsState(
@@ -1017,7 +1275,11 @@ private fun AliveSlot(
                             bitmap = bmp.asImageBitmap(),
                             contentDescription = title,
                             contentScale = ContentScale.Crop,
-                            modifier = Modifier.size(width, height),
+                            modifier = Modifier
+                                .size(width, height)
+                                .graphicsLayer {
+                                    renderEffect = previewEffect
+                                },
                         )
                     }
                 }

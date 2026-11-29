@@ -544,6 +544,8 @@ class HookEntry : XposedModule() {
             // 跨进程读 Settings 有成本 ⇒ 2s 一次（tick 250ms ⇒ 每 8 个 tick）。
             var aodOn = true
             var aodOff = false
+            var lastTexStyle = Int.MIN_VALUE
+            var lastTexScope = Int.MIN_VALUE
             var tick = 0
             // 诊断（v1.22.97）：「拿不到 Application」只打前 3 次
             var ctxWarn = 0
@@ -591,10 +593,23 @@ class HookEntry : XposedModule() {
                     val ver = HookRuntime.systemProperty(
                         com.frederic22.hyperextreme.data.AliveFlag.PROP_VER,
                     ).trim()
+                    val texStyle = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.AliveFlag.PROP_TEX_STYLE,
+                    ).trim().toIntOrNull()?.coerceIn(
+                        com.frederic22.hyperextreme.data.AliveStore.TEX_STYLE_NONE,
+                        com.frederic22.hyperextreme.data.AliveStore.TEX_STYLE_MAX,
+                    ) ?: com.frederic22.hyperextreme.data.AliveStore.TEX_STYLE_NONE
+                    val texScope = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.AliveFlag.PROP_TEX_SCOPE,
+                    ).trim().toIntOrNull()?.coerceIn(
+                        com.frederic22.hyperextreme.data.AliveStore.TEX_SCOPE_DESKTOP,
+                        com.frederic22.hyperextreme.data.AliveStore.TEX_SCOPE_GLOBAL,
+                    ) ?: com.frederic22.hyperextreme.data.AliveStore.TEX_SCOPE_GLOBAL
                     if (tick <= 3 || tick % 60 == 0) {
                         HookRuntime.log(
                             "ALIVE 轮询 tick=$tick active=$active key=$key scope=$scope " +
-                                "style=$style ver=$ver last=$lastKey/$lastScope/$lastStyle/$lastVer",
+                                "style=$style ver=$ver tex=$texStyle/$texScope " +
+                                "last=$lastKey/$lastScope/$lastStyle/$lastVer/$lastTexStyle/$lastTexScope",
                         )
                     }
                     if (!aodOn) {
@@ -609,6 +624,8 @@ class HookEntry : XposedModule() {
                                 lastScope = Int.MIN_VALUE
                                 lastStyle = Int.MIN_VALUE
                                 lastVer = null
+                                lastTexStyle = Int.MIN_VALUE
+                                lastTexScope = Int.MIN_VALUE
                             }
                         }
                     } else {
@@ -645,6 +662,8 @@ class HookEntry : XposedModule() {
                                 lastScope = Int.MIN_VALUE
                                 lastStyle = Int.MIN_VALUE
                                 lastVer = null
+                                lastTexStyle = Int.MIN_VALUE
+                                lastTexScope = Int.MIN_VALUE
                             }
                             if (key != lastKey || scope != lastScope || style != lastStyle ||
                                 ver != lastVer
@@ -653,15 +672,24 @@ class HookEntry : XposedModule() {
                                 if (ctx != null) {
                                     HookRuntime.log(
                                         "ALIVE 开关=开 key=$key scope=$scope style=$style ver=$ver " +
-                                            "→ 启动渲染器",
+                                            "tex=$texStyle/$texScope → 启动渲染器",
                                     )
                                     AliveRenderer.start(ctx, key, scope)
                                     lastKey = key
                                     lastScope = scope
                                     lastStyle = style
                                     lastVer = ver
+                                    lastTexStyle = texStyle
+                                    lastTexScope = texScope
                                     lastStartAt = System.currentTimeMillis()
                                 }
+                            } else if (texStyle != lastTexStyle || texScope != lastTexScope) {
+                                HookRuntime.log(
+                                    "ALIVE 背景纹理热更新：style=$texStyle scope=$texScope",
+                                )
+                                AliveRenderer.updateTexture(texStyle, texScope)
+                                lastTexStyle = texStyle
+                                lastTexScope = texScope
                             }
                         } else if (lastKey != null) {
                             HookRuntime.log("ALIVE 开关=关 → 停止渲染器")
@@ -670,6 +698,8 @@ class HookEntry : XposedModule() {
                             lastScope = Int.MIN_VALUE
                             lastStyle = Int.MIN_VALUE
                             lastVer = null
+                            lastTexStyle = Int.MIN_VALUE
+                            lastTexScope = Int.MIN_VALUE
                         }
                         }
                     }

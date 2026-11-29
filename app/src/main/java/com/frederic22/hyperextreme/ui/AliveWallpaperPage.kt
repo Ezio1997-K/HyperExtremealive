@@ -236,6 +236,8 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
             true, item.id, depth = hasDepth, style = item.style,
             // 换图不改 id ⇒ 必须带上图片版本，否则渲染器不重启、新图进不了 GL
             ver = item.imageVer,
+            texStyle = item.texStyle,
+            texScope = item.texScope,
         )
         // 记「壁纸基准」：aod 侧换壁纸检测拿它当比对值
         val app = ctx.applicationContext ?: ctx

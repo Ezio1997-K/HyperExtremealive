@@ -341,12 +341,44 @@ internal object HookRuntime {
     /** 兜底通道：把模块 `shared_prefs/<name>.xml` 原文读回来（[XposedInterface.openRemoteFile]）。 */
     private var remotePreferencesText: (() -> String?)? = null
 
+    /**
+     * `openRemoteFile("shared_prefs/...")` 熔断标记：
+     * 新版 LSPosed 拒绝含目录分隔符 `/` 的路径并抛 `RemoteException: Invalid path`，
+     * 命中一次后立即熔断禁用，杜绝 250ms 轮询高频空打失败 Binder 与刷爆 logcat，
+     * 后续直接降级由 `getRemotePreferences` / provider 通道读取。
+     */
+    @Volatile
+    private var remotePrefsFileDisabled = false
+
     fun bindRemotePreferences(preferences: android.content.SharedPreferences?) {
         remotePreferences = preferences
     }
 
     fun bindRemotePreferencesFile(reader: () -> String?) {
         remotePreferencesText = reader
+        remotePrefsFileDisabled = false
+    }
+
+    private fun readRemotePrefsXml(): String? {
+        if (remotePrefsFileDisabled) return null
+        val reader = remotePreferencesText ?: return null
+        return try {
+            reader.invoke()
+        } catch (t: Throwable) {
+            val chain = generateSequence(t) { it.cause }.toList()
+            val msg = chain.mapNotNull { it.message }.joinToString(" | ")
+            val shouldTrip = msg.contains("Invalid path", ignoreCase = true) ||
+                chain.any {
+                    it is IllegalArgumentException ||
+                        it is SecurityException ||
+                        it is android.os.RemoteException
+                }
+            if (shouldTrip) {
+                remotePrefsFileDisabled = true
+                log("远程偏好文件通道已熔断（框架拒绝该路径：$msg），改由 getRemotePreferences 通道读取")
+            }
+            null
+        }
     }
 
     /**
@@ -365,7 +397,7 @@ internal object HookRuntime {
                 .getOrDefault(false)
                 .let { if (it) return true }
         }
-        val xml = runCatching { remotePreferencesText?.invoke() }.getOrNull() ?: return false
+        val xml = readRemotePrefsXml() ?: return false
         return Regex("name=\"${MaskPrefs.KEY_DEPTH_OCCLUSION}\"\\s+value=\"true\"")
             .containsMatchIn(xml)
     }
@@ -383,7 +415,7 @@ internal object HookRuntime {
                 .getOrNull()
                 ?.let { return it }
         }
-        val xml = runCatching { remotePreferencesText?.invoke() }.getOrNull() ?: return null
+        val xml = readRemotePrefsXml() ?: return null
         return Regex("name=\"$key\"\\s+value=\"(-?\\d+)\"").find(xml)?.groupValues?.get(1)?.toIntOrNull()
     }
 
@@ -407,7 +439,7 @@ internal object HookRuntime {
 
     /** 通用远程偏好读取（**String**）。文件原文优先（同 [remoteBoolean] 的理由），框架通道兜底。 */
     fun remoteString(key: String): String? {
-        val xml = runCatching { remotePreferencesText?.invoke() }.getOrNull()
+        val xml = readRemotePrefsXml()
         if (xml != null) {
             Regex("name=\"$key\"\\s+value=\"([^\"]*)\"").find(xml)?.groupValues?.get(1)?.let { return it }
         }
@@ -417,7 +449,7 @@ internal object HookRuntime {
     }
 
     private fun readRemoteBoolean(key: String): Boolean? {
-        runCatching { remotePreferencesText?.invoke() }.getOrNull()?.let { xml ->
+        readRemotePrefsXml()?.let { xml ->
             Regex("name=\"$key\"\\s+value=\"(true|false)\"")
                 .find(xml)?.groupValues?.get(1)?.let { return it.toBoolean() }
         }
@@ -440,7 +472,7 @@ internal object HookRuntime {
     private const val REMOTE_BOOL_CACHE_MS = 300L
 
     /** 诊断用：把 prefs 文件原文整段读出来（读不到返回 null）。 */
-    fun remotePrefsTextOrNull(): String? = runCatching { remotePreferencesText?.invoke() }.getOrNull()
+    fun remotePrefsTextOrNull(): String? = readRemotePrefsXml()
 
     private var unlockAt = 0L
     private var unlockValue = false
@@ -1383,7 +1415,7 @@ internal object HookRuntime {
                 .getOrDefault(0L)
                 .let { if (it > token) token = it }
         }
-        val xml = runCatching { remotePreferencesText?.invoke() }.getOrNull()
+        val xml = readRemotePrefsXml()
         if (!xml.isNullOrEmpty()) {
             Regex("name=\"${MaskPrefs.KEY_PROBE_TOKEN}\"\\s+value=\"(\\d+)\"")
                 .find(xml)

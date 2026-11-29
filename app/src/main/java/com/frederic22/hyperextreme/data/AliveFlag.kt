@@ -56,6 +56,18 @@ object AliveFlag {
      */
     const val PROP_DEPTH = "debug.hyperextreme.alive_depth"
 
+    /**
+     * 背景纹理样式：0 无 / 1 直纹玻璃 / 2 曲纹玻璃 / 3 磨砂玻璃。
+     * 见 [AliveStore.TEX_STYLE_NONE]..[AliveStore.TEX_STYLE_MAX]。
+     */
+    const val PROP_TEX_STYLE = "debug.hyperextreme.alive_tex_style"
+
+    /**
+     * 背景纹理作用域：0 仅桌面 / 1 仅锁屏 / 2 全局。
+     * 见 [AliveStore.TEX_SCOPE_DESKTOP]..[AliveStore.TEX_SCOPE_GLOBAL]。
+     */
+    const val PROP_TEX_SCOPE = "debug.hyperextreme.alive_tex_scope"
+
     /** 异步写属性；root 不可用时静默失败（界面状态仍然正确，只是不生效）。 */
     fun push(
         active: Boolean,
@@ -64,13 +76,19 @@ object AliveFlag {
         depth: Boolean = false,
         style: Int = AliveStore.STYLE_QIHANG,
         ver: String = "",
+        texStyle: Int = AliveStore.TEX_STYLE_NONE,
+        texScope: Int = AliveStore.TEX_SCOPE_GLOBAL,
     ) {
+        val clampedTexStyle = texStyle.coerceIn(AliveStore.TEX_STYLE_NONE, AliveStore.TEX_STYLE_MAX)
+        val clampedTexScope = texScope.coerceIn(AliveStore.TEX_SCOPE_DESKTOP, AliveStore.TEX_SCOPE_GLOBAL)
         val script = "setprop $PROP_ACTIVE ${if (active) 1 else 0}; " +
             "setprop $PROP_KEY ${key.orEmpty()}; " +
             "setprop $PROP_SCOPE $scope; " +
             "setprop $PROP_DEPTH ${if (active && depth) 1 else 0}; " +
             "setprop $PROP_STYLE ${if (active) style else 0}; " +
-            "setprop $PROP_VER ${if (active) ver else ""}"
+            "setprop $PROP_VER ${if (active) ver else ""}; " +
+            "setprop $PROP_TEX_STYLE ${if (active) clampedTexStyle else 0}; " +
+            "setprop $PROP_TEX_SCOPE ${if (active) clampedTexScope else AliveStore.TEX_SCOPE_GLOBAL}"
         Thread {
             val r = runCatching { RootShell.run(script) }.getOrNull()
             if (r == null || !r.ok) {

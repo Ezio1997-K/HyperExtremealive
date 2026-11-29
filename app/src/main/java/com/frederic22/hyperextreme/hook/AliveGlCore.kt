@@ -192,6 +192,8 @@ internal object AliveGlCore {
     val SLAM = Curve(0f, 0f, 0f, 1f)
     val SNAP = Curve(0.17f, 0f, 0.83f, 1f)
     val COLLAPSE_TOP = Curve(0.37f, 0.02f, 0.04f, 1f)
+    /** 背景纹理浮现 / 消失 / 快速收起的统一缓动曲线（cubic-bezier(0.23, 0.09, 0.16, 1.0)）。 */
+    val TEX_CURVE = Curve(0.23f, 0.09f, 0.16f, 1f)
 
     /** Android `AccelerateDecelerateInterpolator`：`(cos((t+1)π)+1)/2`。 */
     internal object DefaultCurve {
@@ -628,6 +630,132 @@ void main() {
      * 把 `aod-launcher` 从「加权」改成「直接取 aod」⇒ **启航 AOD→桌面 球外的桌面图整块消失**。
      * 两个样式的 blend 分支口径本来就不同，别为了少写几十行再合并。
      */
+    /**
+     * 程序化静态壁纸玻璃采样函数（GLES 2.0，纯数学自研，+0 KB 资源增量）。
+     *
+     * 三款静态壁纸玻璃样式：
+     * - `uTexStyle == 1`：直纹玻璃（宽幅竖向柱面 0.04 ≈ 25 根 + 非对称光学剖面 + 纯横向克制折射 0.03 + 轻柔 5-tap 抗锯齿，全屏平滑渐进浮现，零色散/零硬黑边）
+     * - `uTexStyle == 2`：曲纹玻璃（同源宽幅柱面 0.05 ≈ 20 根 + 纵向低频 6 周期正弦波浪 + 斜向微折射，全屏平滑渐进浮现）
+     * - `uTexStyle == 3`：磨砂玻璃（纯程序化 ~2.6px 平滑微晶噪声 3 点有限差分梯度折射 + 轻柔 5-tap 抗锯齿 + minGray 高度截断 + 3 层低频 FBM 云雾溶解）
+     *
+     * 按层传入独立进度 `prog`（`uLockTexProg` / `uDeskTexProg`）：
+     * `uTexStyle < 0.5 || prog <= 0.001` 时直接退化为单次 `texture2D`，零额外开销。
+     */
+    private const val GLASS_SAMPLER_GLSL = """
+uniform float uTexStyle;
+uniform float uLockTexProg;
+uniform float uDeskTexProg;
+uniform vec2  uTexMaskOffset;
+uniform float uScreenW;
+uniform float uScreenH;
+
+float texHash21(vec2 p) {
+    vec2 q = fract(p * vec2(0.1031, 0.1030));
+    q += dot(q, q.yx + 33.33);
+    return fract((q.x + q.y) * q.x);
+}
+
+float texSmoothNoise(vec2 p) {
+    vec2 cell = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float n00 = texHash21(cell);
+    float n10 = texHash21(cell + vec2(1.0, 0.0));
+    float n01 = texHash21(cell + vec2(0.0, 1.0));
+    float n11 = texHash21(cell + vec2(1.0, 1.0));
+    return mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
+}
+
+float texCloudMask(vec2 uv) {
+    vec2 p = uv * vec2(2.6, 4.6) + uTexMaskOffset;
+    float s = 0.0;
+    s += 0.55 * texSmoothNoise(p);
+    s += 0.30 * texSmoothNoise(p * 2.03 + vec2(17.1, 31.7));
+    s += 0.15 * texSmoothNoise(p * 4.07 + vec2(53.3, 11.9));
+    return clamp(s, 0.0, 1.0);
+}
+
+vec3 texSoftBlur5(sampler2D tex, vec2 uv, vec2 rad) {
+    vec3 acc = texture2D(tex, uv).rgb * 0.44;
+    acc += texture2D(tex, clamp(uv + vec2( rad.x,  rad.y * 0.45), 0.0, 1.0)).rgb * 0.14;
+    acc += texture2D(tex, clamp(uv + vec2(-rad.x, -rad.y * 0.45), 0.0, 1.0)).rgb * 0.14;
+    acc += texture2D(tex, clamp(uv + vec2(-rad.x * 0.45,  rad.y), 0.0, 1.0)).rgb * 0.14;
+    acc += texture2D(tex, clamp(uv + vec2( rad.x * 0.45, -rad.y), 0.0, 1.0)).rgb * 0.14;
+    return acc;
+}
+
+vec3 sampleFlutedGlass(sampler2D tex, vec2 uv, float prog, bool curved) {
+    float p = clamp(prog, 0.0, 1.0);
+    // 约 6 个柔和 S 弯（6 * 2π ≈ 37.7）；柱宽稳态定型，底图保持 1.0 无缩放跳变、无中轴扫掠割裂
+    float wave = curved ? (0.045 * sin(uv.y * 37.7)) : 0.0;
+    float ribWidth = curved ? 0.050 : 0.040;
+    float localX = fract(((uv.x - 0.5) - wave) / ribWidth + 0.5);
+
+    // 非对称三次幂光学柱面折射剖面，零色散、零硬叠黑边
+    float lensCurve = localX * localX * localX;
+    float focus = curved ? 0.5 : 0.7;
+    float distF = abs(lensCurve - focus);
+    float g = (lensCurve < focus) ? (distF / focus) : (distF / (1.0 - focus));
+    float refractDir = (1.0 - sqrt(clamp(g, 0.0, 1.0))) * 2.0 - 1.0;
+
+    float ampX = 0.030 * p;
+    float ampY = curved ? (-0.007 * p) : 0.0;
+    vec2 ruv = clamp(uv + vec2(refractDir * ampX, refractDir * ampY), 0.0, 1.0);
+
+    // 极轻量 5-tap 柔化随进度同步拉起，抑制高频壁纸锯齿
+    float minDim = min(max(uScreenW, 1.0), max(uScreenH, 1.0));
+    float blurPx = 2.2 * (minDim / 1080.0) * p;
+    vec2 blurRad = vec2(blurPx / max(uScreenW, 1.0), blurPx / max(uScreenH, 1.0));
+    vec3 origCol = texture2D(tex, uv).rgb;
+    vec3 glassCol = texSoftBlur5(tex, ruv, blurRad);
+    return clamp(mix(origCol, glassCol, p), 0.0, 1.0);
+}
+
+vec3 sampleFrostedGlass(sampler2D tex, vec2 uv, float prog) {
+    float p = clamp(prog, 0.0, 1.0);
+    // 3 层低频程序化 FBM 云雾溶解遮罩（maskThreshold: 1.0 → 0.0）
+    float cloud = texCloudMask(uv);
+    float fw = 0.06;
+    float edge = mix(1.0 + fw, -fw, p);
+    float reveal = smoothstep(edge - fw, edge + fw, cloud);
+    vec3 origCol = texture2D(tex, uv).rgb;
+    if (reveal <= 0.001) {
+        return origCol;
+    }
+
+    // 纯程序化 ~2.6px 物理尺度平滑细砂高度场 + minGray(1.0→0.0) 渐进截断 + 3 点有限差分折射
+    float minDim = min(max(uScreenW, 1.0), max(uScreenH, 1.0));
+    float cellPx = max(2.6 * (minDim / 1080.0), 1.5);
+    vec2 pCoord = vec2(uv.x * max(uScreenW, 1.0), uv.y * max(uScreenH, 1.0)) / cellPx;
+    float stepCell = 1.0 / cellPx;
+    float minGray = 1.0 - p;
+    float h0 = max(texSmoothNoise(pCoord), minGray);
+    float hx = max(texSmoothNoise(pCoord - vec2(stepCell, 0.0)), minGray);
+    float hy = max(texSmoothNoise(pCoord - vec2(0.0, stepCell)), minGray);
+    vec2 grad = vec2(hx - h0, hy - h0);
+
+    vec2 ruv = clamp(uv + grad * 0.095 * reveal, 0.0, 1.0);
+    // 轻量 5-tap 柔化压制锐利文字与线条锯齿
+    float blurPx = 2.4 * (minDim / 1080.0) * p * reveal;
+    vec2 blurRad = vec2(blurPx / max(uScreenW, 1.0), blurPx / max(uScreenH, 1.0));
+    vec3 frosted = texSoftBlur5(tex, ruv, blurRad);
+    return clamp(mix(origCol, frosted, reveal), 0.0, 1.0);
+}
+
+vec3 sampleLayerGlass(sampler2D tex, vec2 uv, float prog) {
+    if (uTexStyle < 0.5 || prog <= 0.001) {
+        return texture2D(tex, uv).rgb;
+    }
+    if (uTexStyle < 1.5) {
+        return sampleFlutedGlass(tex, uv, prog, false);
+    }
+    if (uTexStyle < 2.5) {
+        return sampleFlutedGlass(tex, uv, prog, true);
+    }
+    return sampleFrostedGlass(tex, uv, prog);
+}
+"""
+
     const val BLEND_FRAG_QIHANG = """
 precision highp float;
 varying vec2 vUv;
@@ -642,7 +770,7 @@ uniform vec2 uTranslation;
 uniform float uLensScale;
 uniform float uAspect;
 uniform float uDim;
-
+""" + GLASS_SAMPLER_GLSL + """
 vec4 applyDarkIfNeed4(vec4 color, float darkStrength) {
     if (darkStrength <= 0.01) {
         return color;
@@ -665,7 +793,7 @@ vec3 getLauncherColor() {
         return vec3(0.0, 0.0, 0.0);
     }
     vec2 uv = vUv + vec2(-uTranslation.x, uTranslation.y);
-    vec3 launcherTex = texture2D(uLauncher, uv).rgb;
+    vec3 launcherTex = sampleLayerGlass(uLauncher, uv, uDeskTexProg);
     float factor = smoothstep(uLensScale - 0.002, uLensScale, dist);
     return mix(launcherTex, vec3(0.0, 0.0, 0.0), factor);
 }
@@ -675,13 +803,13 @@ void main() {
     if (uRatio.x > 0.999999) {
         contentColor = texture2D(uAod, vUv).rgb;
     } else if (uRatio.y > 0.999999) {
-        contentColor = texture2D(uLock, vUv).rgb;
+        contentColor = sampleLayerGlass(uLock, vUv, uLockTexProg);
     } else if (uRatio.z > 0.999999) {
         contentColor = getLauncherColor();
     } else if (uRatio.x < 0.000001) {
         // lock-launcher 融合
-        vec3 lockTex = texture2D(uLock, vUv).rgb;
-        vec3 launcherTex = texture2D(uLauncher, vUv).rgb;
+        vec3 lockTex = sampleLayerGlass(uLock, vUv, uLockTexProg);
+        vec3 launcherTex = sampleLayerGlass(uLauncher, vUv, uDeskTexProg);
         contentColor = (lockTex * uRatio.y + launcherTex * uRatio.z) / (uRatio.y + uRatio.z);
     } else if (uRatio.y < 0.000001) {
         // aod-launcher 融合：**加权**（fork2）。球扩时球外靠 getLauncherColor 的圆裁铺开。
@@ -733,7 +861,7 @@ uniform vec2 uTranslation;
 uniform float uLensScale;
 uniform float uAspect;
 uniform float uDim;
-
+""" + GLASS_SAMPLER_GLSL + """
 vec4 applyDarkIfNeed4(vec4 color, float darkStrength) {
     if (darkStrength <= 0.01) {
         return color;
@@ -760,7 +888,7 @@ uniform float uAodShape;
  * （含 −5° 倾角）。AOD 态相纸 0.705 屏宽 ⇒ 只露中间一条；放大到 2.35 时自动整屏。
  */
 vec3 getLauncherColor() {
-    if (uAodShape < 0.5) return texture2D(uLauncher, vUv).rgb;
+    if (uAodShape < 0.5) return sampleLayerGlass(uLauncher, vUv, uDeskTexProg);
     vec2 p = vec2(vUv.x, vUv.y * uAspect);
     vec2 c = vec2(0.5 + uTranslation.x, (0.5 - uTranslation.y) * uAspect);
     vec2 d = p - c;
@@ -773,7 +901,7 @@ vec3 getLauncherColor() {
     float feather = max(edge.x, edge.y);
     float a = 1.0 - smoothstep(-0.002, 0.002, feather);
     if (a <= 0.0) return vec3(0.0, 0.0, 0.0);
-    return texture2D(uLauncher, vUv).rgb * a;
+    return sampleLayerGlass(uLauncher, vUv, uDeskTexProg) * a;
 }
 
 void main() {
@@ -781,13 +909,13 @@ void main() {
     if (uRatio.x > 0.999999) {
         contentColor = texture2D(uAod, vUv).rgb;
     } else if (uRatio.y > 0.999999) {
-        contentColor = texture2D(uLock, vUv).rgb;
+        contentColor = sampleLayerGlass(uLock, vUv, uLockTexProg);
     } else if (uRatio.z > 0.999999) {
         contentColor = getLauncherColor();
     } else if (uRatio.x < 0.000001) {
         // lock-launcher 融合
-        vec3 lockTex = texture2D(uLock, vUv).rgb;
-        vec3 launcherTex = texture2D(uLauncher, vUv).rgb;
+        vec3 lockTex = sampleLayerGlass(uLock, vUv, uLockTexProg);
+        vec3 launcherTex = sampleLayerGlass(uLauncher, vUv, uDeskTexProg);
         contentColor = (lockTex * uRatio.y + launcherTex * uRatio.z) / (uRatio.y + uRatio.z);
     } else if (uRatio.y < 0.000001) {
         // aod-launcher：**直接取 aod**（openalive）。「AOD 图 ≠ 桌面图」的过渡

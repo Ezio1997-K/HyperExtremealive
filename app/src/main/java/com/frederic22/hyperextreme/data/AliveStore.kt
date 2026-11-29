@@ -37,6 +37,10 @@ internal data class AliveItem(
     val aodFollowLock: Boolean = true,
     /** AOD 自己的源图（留光 + 关一致 时才有值）。⚠️ 它不是 [aod]（那是生成的预览图）。 */
     val aodSrc: File? = null,
+    /** 背景纹理样式：0 无 / 1 直纹玻璃 / 2 曲纹玻璃 / 3 磨砂玻璃。 */
+    val texStyle: Int = AliveStore.TEX_STYLE_NONE,
+    /** 背景纹理作用域：0 仅桌面 / 1 仅锁屏 / 2 全局（默认全局）。 */
+    val texScope: Int = AliveStore.TEX_SCOPE_GLOBAL,
     /**
      * AOD 预览的**运行期递增版本号**（不写 meta、不参与持久化）。
      *
@@ -141,6 +145,18 @@ internal object AliveStore {
     /** 息屏样式：银河（galaxy 遮罩）。 */
     const val STYLE_GALAXY = 5
 
+    /** 背景纹理样式（专为静态壁纸调教的四档）：0 无 / 1 直纹玻璃 / 2 曲纹玻璃 / 3 磨砂玻璃。 */
+    const val TEX_STYLE_NONE = 0
+    const val TEX_STYLE_STRAIGHT = 1
+    const val TEX_STYLE_CURVE = 2
+    const val TEX_STYLE_FROSTED = 3
+    const val TEX_STYLE_MAX = TEX_STYLE_FROSTED
+
+    /** 背景纹理作用域：0 仅桌面 / 1 仅锁屏 / 2 全局。 */
+    const val TEX_SCOPE_DESKTOP = 0
+    const val TEX_SCOPE_LOCK = 1
+    const val TEX_SCOPE_GLOBAL = 2
+
     /** 是否属于遮罩帧管线（留光 / 星月 / 轻启 / 山脉 / 银河）。 */
     fun isMaskStyle(style: Int): Boolean = style in STYLE_LIUGUANG..STYLE_GALAXY
 
@@ -219,6 +235,8 @@ internal object AliveStore {
             style = o.optInt("style", STYLE_QIHANG),
             aodFollowLock = o.optBoolean("aodFollowLock", true),
             aodSrc = slot("aodSrc"),
+            texStyle = o.optInt("texStyle", TEX_STYLE_NONE).coerceIn(TEX_STYLE_NONE, TEX_STYLE_MAX),
+            texScope = o.optInt("texScope", TEX_SCOPE_GLOBAL).coerceIn(TEX_SCOPE_DESKTOP, TEX_SCOPE_GLOBAL),
         )
     }.getOrNull()
 
@@ -366,6 +384,8 @@ internal object AliveStore {
                     put("style", item.style)
                     put("aodFollowLock", item.aodFollowLock)
                     item.aodSrc?.let { put("aodSrc", it.name) }
+                    put("texStyle", item.texStyle)
+                    put("texScope", item.texScope)
                 }.toString(),
             )
         }.onFailure { Log.w(TAG, "写 meta 失败：${it.message}") }
@@ -556,6 +576,20 @@ internal object AliveStore {
         fun setAodFollowLock(follow: Boolean): AliveItem {
             if (item.aodFollowLock == follow) return item
             return item.copy(aodFollowLock = follow).also { item = it }
+        }
+
+        /** 切「背景纹理」样式（0..3）。 */
+        fun setTexStyle(style: Int): AliveItem {
+            val clamped = style.coerceIn(TEX_STYLE_NONE, TEX_STYLE_MAX)
+            if (item.texStyle == clamped) return item
+            return item.copy(texStyle = clamped).also { item = it }
+        }
+
+        /** 切「纹理作用域」（0 仅桌面 / 1 仅锁屏 / 2 全局）。 */
+        fun setTexScope(scope: Int): AliveItem {
+            val clamped = scope.coerceIn(TEX_SCOPE_DESKTOP, TEX_SCOPE_GLOBAL)
+            if (item.texScope == clamped) return item
+            return item.copy(texScope = clamped).also { item = it }
         }
 
         /** AOD 预览：写 `aod.png.draft`，commit 时转正。 */

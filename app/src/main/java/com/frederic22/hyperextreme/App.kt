@@ -150,6 +150,8 @@ class App : Application() {
                     (aliveItem?.lockSubject != null || aliveItem?.lockMask != null),
                 style = aliveItem?.style ?: com.frederic22.hyperextreme.data.AliveStore.STYLE_QIHANG,
                 ver = aliveItem?.imageVer.orEmpty(),
+                texStyle = aliveItem?.texStyle ?: com.frederic22.hyperextreme.data.AliveStore.TEX_STYLE_NONE,
+                texScope = aliveItem?.texScope ?: com.frederic22.hyperextreme.data.AliveStore.TEX_SCOPE_GLOBAL,
             )
             val infVariant = prefs.infinityActiveVariant
             InfinityFlag.push(
