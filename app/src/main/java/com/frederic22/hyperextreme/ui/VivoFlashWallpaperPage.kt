@@ -41,11 +41,16 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.vivo.VivoEngineRuntime
 import com.frederic22.hyperextreme.vivo.VivoFlashPreset
+import com.frederic22.hyperextreme.vivo.VivoFlashSpec
 import com.frederic22.hyperextreme.vivo.VivoPresetStore
 import com.frederic22.hyperextreme.vivo.VivoWallpaperApply
 import com.frederic22.hyperextreme.vivo.VivoWallpaperService
 import com.frederic22.hyperextreme.wallpaper.SpatialServiceMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.BasicComponent
@@ -59,6 +64,9 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
+
+private val vivoFlashApplyScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+private val vivoFlashStateSyncTick = MutableStateFlow(0)
 
 /**
  * 二级页「闪卡壁纸」（Stage 2A，严格对齐上游 [AliveWallpaperDetail] 预设卡片流交互）。
@@ -130,15 +138,6 @@ internal fun VivoFlashWallpaperDetail(state: MaskUiState) {
                     }
                     serviceRunning = running
                     activeId = targetId
-                    if (running) {
-                        withContext(Dispatchers.IO) {
-                            VivoPresetStore.notifySystemUiAodConfig(
-                                ctx,
-                                active = true,
-                                aodBrightness = effectiveAodBrightness(),
-                            )
-                        }
-                    }
                 }
             }
         }
@@ -194,6 +193,17 @@ internal fun VivoFlashWallpaperDetail(state: MaskUiState) {
         sheetOpen = true
     }
 
+    LaunchedEffect(Unit) {
+        var first = true
+        vivoFlashStateSyncTick.collect {
+            if (first) {
+                first = false
+            } else {
+                reload++
+            }
+        }
+    }
+
     fun applyPreset(preset: VivoFlashPreset) {
         val other = WallpaperConflict.running(ctx, state, WallpaperChain.VIVO_FLASH)
         if (other != null) {
@@ -203,57 +213,63 @@ internal fun VivoFlashWallpaperDetail(state: MaskUiState) {
         }
         haptic()
         busy = true
-        scope.launch {
+        val appCtx = ctx.applicationContext
+        val appPrefs = MaskPrefs(appCtx)
+        val aodBright = effectiveAodBrightness()
+        vivoFlashApplyScope.launch {
             try {
                 Log.i("VivoFlashPage", "applyPreset: id=${preset.id}, style=${preset.style}")
                 val outcome = withContext(Dispatchers.IO) {
-                    VivoWallpaperApply.apply(ctx, preset, effectiveAodBrightness())
+                    VivoWallpaperApply.apply(appCtx, preset, aodBright)
                 }
                 when (outcome) {
                     VivoWallpaperApply.Outcome.HotReloaded -> {
-                        prefs.setVivoFlashPresetOrder(
-                            listOf(preset.id) + prefs.vivoFlashPresetOrder.filterNot { it == preset.id },
+                        appPrefs.setVivoFlashPresetOrder(
+                            listOf(preset.id) + appPrefs.vivoFlashPresetOrder.filterNot { it == preset.id },
                         )
                         serviceRunning = true
                         activeId = preset.id
-                        Toast.makeText(ctx, "闪卡壁纸已切换为「${preset.badge}」", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(appCtx, "闪卡壁纸已切换为「${preset.badge}」", Toast.LENGTH_SHORT).show()
                     }
                     VivoWallpaperApply.Outcome.AppliedDirect -> {
-                        prefs.setVivoFlashPresetOrder(
-                            listOf(preset.id) + prefs.vivoFlashPresetOrder.filterNot { it == preset.id },
+                        appPrefs.setVivoFlashPresetOrder(
+                            listOf(preset.id) + appPrefs.vivoFlashPresetOrder.filterNot { it == preset.id },
                         )
                         serviceRunning = true
                         activeId = preset.id
-                        Toast.makeText(ctx, "闪卡壁纸已应用（${preset.badge}）", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(appCtx, "闪卡壁纸已应用（${preset.badge}）", Toast.LENGTH_SHORT).show()
                     }
                     is VivoWallpaperApply.Outcome.OpenedPicker -> {
-                        prefs.setVivoFlashPresetOrder(
-                            listOf(preset.id) + prefs.vivoFlashPresetOrder.filterNot { it == preset.id },
+                        appPrefs.setVivoFlashPresetOrder(
+                            listOf(preset.id) + appPrefs.vivoFlashPresetOrder.filterNot { it == preset.id },
                         )
-                        Toast.makeText(ctx, "请在系统预览页点击应用完成设置", Toast.LENGTH_LONG).show()
+                        Toast.makeText(appCtx, "请在系统预览页点击应用完成设置", Toast.LENGTH_LONG).show()
                     }
                     is VivoWallpaperApply.Outcome.OpenedChooser -> {
-                        prefs.setVivoFlashPresetOrder(
-                            listOf(preset.id) + prefs.vivoFlashPresetOrder.filterNot { it == preset.id },
+                        appPrefs.setVivoFlashPresetOrder(
+                            listOf(preset.id) + appPrefs.vivoFlashPresetOrder.filterNot { it == preset.id },
                         )
                         val tip = if (outcome.fallbackReason.isNullOrBlank()) {
                             "请在动态壁纸列表中选择「HyperExtreme」完成应用"
                         } else {
                             "已打开系统动态壁纸列表，请选择「HyperExtreme」（${outcome.fallbackReason}）"
                         }
-                        Toast.makeText(ctx, tip, Toast.LENGTH_LONG).show()
+                        Toast.makeText(appCtx, tip, Toast.LENGTH_LONG).show()
                     }
                     is VivoWallpaperApply.Outcome.Failed -> {
                         Log.e("VivoFlashPage", "applyPreset failed: ${outcome.reason}")
-                        Toast.makeText(ctx, "应用失败：${outcome.reason}", Toast.LENGTH_LONG).show()
+                        Toast.makeText(appCtx, "应用失败：${outcome.reason}", Toast.LENGTH_LONG).show()
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 val msg = t.message ?: t.javaClass.simpleName
                 Log.e("VivoFlashPage", "applyPreset unexpected error: $msg", t)
-                Toast.makeText(ctx, "应用异常：$msg", Toast.LENGTH_LONG).show()
+                Toast.makeText(appCtx, "应用异常：$msg", Toast.LENGTH_LONG).show()
             } finally {
                 busy = false
+                vivoFlashStateSyncTick.value = vivoFlashStateSyncTick.value + 1
             }
         }
     }
@@ -262,28 +278,30 @@ internal fun VivoFlashWallpaperDetail(state: MaskUiState) {
         if (!serviceRunning && activeId.isEmpty()) return
         haptic()
         busy = true
-        scope.launch {
+        val appCtx = ctx.applicationContext
+        vivoFlashApplyScope.launch {
             try {
-                withContext(Dispatchers.IO) {
-                    SpatialServiceMode.disable(ctx) { VivoPresetStore.clearServiceTarget(it) }
+                val cleared = withContext(Dispatchers.IO) {
+                    VivoWallpaperApply.disableSideSpecific(appCtx)
                 }
-                val stillRunning = withContext(Dispatchers.IO) {
-                    SpatialServiceMode.isRunning(ctx, VivoWallpaperService::class.java)
-                }
+                val stillRunning = !cleared
                 serviceRunning = stillRunning
                 activeId = if (stillRunning) activeId else ""
                 if (stillRunning) {
                     Log.e("VivoFlashPage", "clearActive: VivoWallpaperService still running after clear()")
-                    Toast.makeText(ctx, "关闭闪卡壁纸未生效，请在系统壁纸中切换其他壁纸", Toast.LENGTH_LONG).show()
+                    Toast.makeText(appCtx, "关闭闪卡壁纸未生效，请在系统壁纸中切换其他壁纸", Toast.LENGTH_LONG).show()
                 } else {
-                    Toast.makeText(ctx, "闪卡壁纸已关闭", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(appCtx, "闪卡壁纸已关闭", Toast.LENGTH_SHORT).show()
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 val msg = t.message ?: t.javaClass.simpleName
                 Log.e("VivoFlashPage", "clearActive error: $msg", t)
-                Toast.makeText(ctx, "关闭失败：$msg", Toast.LENGTH_LONG).show()
+                Toast.makeText(appCtx, "关闭失败：$msg", Toast.LENGTH_LONG).show()
             } finally {
                 busy = false
+                vivoFlashStateSyncTick.value = vivoFlashStateSyncTick.value + 1
             }
         }
     }
@@ -455,7 +473,11 @@ internal fun VivoFlashWallpaperDetail(state: MaskUiState) {
                         prefs.setVivoFlashAodBrightnessOn(on)
                         if (serviceRunning) {
                             scope.launch(Dispatchers.IO) {
-                                VivoPresetStore.updateActiveAodBrightness(ctx, effectiveAodBrightness())
+                                VivoPresetStore.updateActiveAodBrightness(
+                                    ctx,
+                                    VivoFlashSpec.FAMILY_FLASH,
+                                    effectiveAodBrightness(),
+                                )
                             }
                         }
                     },
@@ -475,7 +497,11 @@ internal fun VivoFlashWallpaperDetail(state: MaskUiState) {
                         prefs.setVivoFlashAodBrightness(aodBrightness)
                         if (serviceRunning) {
                             scope.launch(Dispatchers.IO) {
-                                VivoPresetStore.updateActiveAodBrightness(ctx, effectiveAodBrightness())
+                                VivoPresetStore.updateActiveAodBrightness(
+                                    ctx,
+                                    VivoFlashSpec.FAMILY_FLASH,
+                                    effectiveAodBrightness(),
+                                )
                             }
                         }
                     },
@@ -574,7 +600,7 @@ internal fun VivoFlashWallpaperDetail(state: MaskUiState) {
                         scope.launch {
                             if (serviceRunning) {
                                 withContext(Dispatchers.IO) {
-                                    SpatialServiceMode.disable(ctx) { VivoPresetStore.clearServiceTarget(it) }
+                                    VivoWallpaperApply.disableSideSpecific(ctx)
                                 }
                             }
                             clearSeq++
@@ -597,7 +623,7 @@ internal fun VivoFlashWallpaperDetail(state: MaskUiState) {
             editing = null
             creating = false
             scope.launch {
-                val persisted = withContext(Dispatchers.IO) { VivoPresetStore.savePreset(ctx, saved) }
+                val persisted = withContext(Dispatchers.IO) { VivoPresetStore.commitPresetDraftAndSave(ctx, saved) }
                 if (wasNew) {
                     prefs.setVivoFlashPresetOrder(
                         listOf(persisted.id) + prefs.vivoFlashPresetOrder.filterNot { it == persisted.id },
@@ -616,12 +642,19 @@ internal fun VivoFlashWallpaperDetail(state: MaskUiState) {
             }
         },
         onDismiss = {
-            val abandoned = if (creating) editing else null
+            val currentEditing = editing
+            val wasNew = creating
             sheetOpen = false
             editing = null
             creating = false
-            if (abandoned != null) {
-                scope.launch(Dispatchers.IO) { VivoPresetStore.deletePreset(ctx, abandoned.id) }
+            if (currentEditing != null) {
+                scope.launch(Dispatchers.IO) {
+                    if (wasNew) {
+                        VivoPresetStore.deletePreset(ctx, currentEditing.id)
+                    } else {
+                        VivoPresetStore.discardDraft(ctx, VivoFlashSpec.FAMILY_FLASH, currentEditing.id)
+                    }
+                }
             }
         },
     )

@@ -12,6 +12,9 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.RandomAccessFile;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Locale;
@@ -57,41 +60,87 @@ public final class VivoEngineRuntime extends ContextWrapper {
     }
 
     public static VivoEngineRuntime open(Context host) throws Exception {
-        File code = unpack(host, "engine.apk");
-        File textures = unpack(host, "textures.zip");
-        File pag = unpack(host, "libpag.so");
-        File avc = unpack(host, "libffavc.so");
-        File nativeDir = new File(host.getCodeCacheDir(), "vivo-native-" + pag.getName() + "-" + avc.getName());
-        if (!nativeDir.isDirectory() && !nativeDir.mkdirs()) {
-            throw new IOException("Cannot prepare Vivo native library directory");
-        }
-        for (File source : new File[]{pag, avc}) {
-            File target = new File(nativeDir, source == pag ? "libpag.so" : "libffavc.so");
-            boolean valid = false;
-            if (target.isFile()) {
-                try (InputStream expected = new FileInputStream(source);
-                     InputStream current = new FileInputStream(target)) {
-                    valid = hash(expected).equals(hash(current));
-                }
-            }
-            if (!valid) {
-                if (target.exists() && !target.delete()) {
-                    throw new IOException("Cannot replace Vivo native library: " + target.getName());
-                }
-                try (InputStream input = new FileInputStream(source);
-                     FileOutputStream output = new FileOutputStream(target)) {
-                    if (!target.setReadOnly()) {
-                        throw new IOException("Cannot protect Vivo native library: " + target.getName());
-                    }
-                    byte[] buffer = new byte[65536];
-                    for (int n; (n = input.read(buffer)) != -1; ) {
-                        output.write(buffer, 0, n);
-                    }
-                    output.getFD().sync();
-                }
+        File cacheDir = ensureDir(new File(host.getCodeCacheDir(), "vivo-runtime"), "Vivo runtime cache unavailable");
+        File lockFile = new File(cacheDir, ".unpack.lock");
+        File code;
+        File textures;
+        File nativeDir;
+        synchronized (VivoEngineRuntime.class) {
+            try (RandomAccessFile raf = new RandomAccessFile(lockFile, "rw");
+                 FileChannel ch = raf.getChannel();
+                 FileLock ignored = ch.lock()) {
+                code = unpackLocked(host, cacheDir, "engine.apk");
+                textures = unpackLocked(host, cacheDir, "textures.zip");
+                File pag = unpackLocked(host, cacheDir, "libpag.so");
+                File avc = unpackLocked(host, cacheDir, "libffavc.so");
+                nativeDir = ensureDir(
+                    new File(host.getCodeCacheDir(), "vivo-native-" + pag.getName() + "-" + avc.getName()),
+                    "Cannot prepare Vivo native library directory"
+                );
+                installNativeLocked(pag, nativeDir, "libpag.so");
+                installNativeLocked(avc, nativeDir, "libffavc.so");
             }
         }
         return new VivoEngineRuntime(host, code, textures, nativeDir);
+    }
+
+    private static File ensureDir(File dir, String errMsg) throws IOException {
+        if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) {
+            throw new IOException(errMsg);
+        }
+        return dir;
+    }
+
+    private static void installNativeLocked(File source, File nativeDir, String libName) throws Exception {
+        File target = new File(nativeDir, libName);
+        String expectedHash;
+        try (InputStream expected = new FileInputStream(source)) {
+            expectedHash = hash(expected);
+        }
+        if (target.isFile()) {
+            try (InputStream current = new FileInputStream(target)) {
+                if (expectedHash.equals(hash(current))) {
+                    target.setReadOnly();
+                    return;
+                }
+            }
+        }
+        File temp = File.createTempFile("vivo-so-", ".tmp", nativeDir);
+        try {
+            try (InputStream input = new FileInputStream(source);
+                 FileOutputStream output = new FileOutputStream(temp)) {
+                byte[] buffer = new byte[65536];
+                for (int n; (n = input.read(buffer)) != -1; ) {
+                    output.write(buffer, 0, n);
+                }
+                output.getFD().sync();
+            }
+            if (!temp.setReadOnly()) {
+                throw new IOException("Cannot protect Vivo native library: " + libName);
+            }
+            if (target.exists() && !target.delete()) {
+                // 另一进程可能已原子发布有效文件，复核哈希即可复用
+                if (target.isFile()) {
+                    try (InputStream current = new FileInputStream(target)) {
+                        if (expectedHash.equals(hash(current))) return;
+                    }
+                }
+                throw new IOException("Cannot replace Vivo native library: " + libName);
+            }
+            if (!temp.renameTo(target)) {
+                if (target.isFile()) {
+                    try (InputStream current = new FileInputStream(target)) {
+                        if (expectedHash.equals(hash(current))) return;
+                    }
+                }
+                throw new IOException("Cannot publish Vivo native library: " + libName);
+            }
+        } finally {
+            if (temp.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                temp.delete();
+            }
+        }
     }
 
     private VivoEngineRuntime(Context host, File code, File textures, File nativeDir) throws Exception {
@@ -126,26 +175,21 @@ public final class VivoEngineRuntime extends ContextWrapper {
         }
     }
 
-    private static synchronized File unpack(Context host, String name) throws Exception {
+    private static File unpackLocked(Context host, File directory, String name) throws Exception {
         String expected = readAssetText(host.getAssets(), PREFIX + name + ".sha256").trim();
         if (!expected.matches("[a-f0-9]{64}")) {
             throw new IOException("Invalid Vivo runtime digest for " + name);
         }
-        File directory = new File(host.getCodeCacheDir(), "vivo-runtime");
-        if (!directory.isDirectory() && !directory.mkdirs()) {
-            throw new IOException("Vivo runtime cache unavailable");
-        }
+        ensureDir(directory, "Vivo runtime cache unavailable");
         File ready = new File(directory, expected + (name.endsWith(".apk") ? ".apk" : ".zip"));
         if (ready.isFile()) {
             try (InputStream input = new FileInputStream(ready)) {
                 if (expected.equals(hash(input))) {
-                    if (!ready.setReadOnly()) {
-                        throw new IOException("Cannot protect Vivo runtime cache");
-                    }
+                    ready.setReadOnly();
                     return ready;
                 }
             }
-            if (!ready.delete()) {
+            if (!ready.delete() && ready.isFile()) {
                 throw new IOException("Cannot replace damaged Vivo runtime cache");
             }
         }
@@ -154,9 +198,6 @@ public final class VivoEngineRuntime extends ContextWrapper {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             try (InputStream input = host.getAssets().open(PREFIX + name);
                  FileOutputStream output = new FileOutputStream(temporary)) {
-                if (!temporary.setReadOnly()) {
-                    throw new IOException("Cannot protect Vivo renderer code");
-                }
                 byte[] buffer = new byte[65536];
                 for (int n; (n = input.read(buffer)) != -1; ) {
                     output.write(buffer, 0, n);
@@ -167,12 +208,21 @@ public final class VivoEngineRuntime extends ContextWrapper {
             if (!expected.equals(hex(digest.digest()))) {
                 throw new IOException("Vivo runtime checksum mismatch for " + name);
             }
+            if (!temporary.setReadOnly()) {
+                throw new IOException("Cannot protect Vivo renderer code");
+            }
             if (!temporary.renameTo(ready)) {
+                if (ready.isFile()) {
+                    try (InputStream checkIn = new FileInputStream(ready)) {
+                        if (expected.equals(hash(checkIn))) return ready;
+                    }
+                }
                 throw new IOException("Cannot store Vivo renderer code");
             }
             return ready;
         } finally {
             if (temporary.exists()) {
+                //noinspection ResultOfMethodCallIgnored
                 temporary.delete();
             }
         }

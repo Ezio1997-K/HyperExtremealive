@@ -63,8 +63,10 @@ import androidx.compose.ui.unit.dp
 import com.frederic22.hyperextreme.ui.nav.NavBarBottomGap
 import com.frederic22.hyperextreme.vivo.VivoFlashPreset
 import com.frederic22.hyperextreme.vivo.VivoFlashSpec
+import com.frederic22.hyperextreme.vivo.VivoLiquidSpec
 import com.frederic22.hyperextreme.vivo.VivoPhotoViewport
 import com.frederic22.hyperextreme.vivo.VivoPresetStore
+import com.frederic22.hyperextreme.vivo.VivoSubjectSegmenter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -83,8 +85,8 @@ private val FLASH_SHEET_CARD_RADIUS = 16.dp
 private val FLASH_SHEET_CHIP_RADIUS = 12.dp
 
 /**
- * 闪卡壁纸三级玻璃编辑浮页（对齐上游 [AliveGroupSheet] / [InfinityDetailSheet] 清爽排版，
- * 开关项下不堆砌小字备注）。
+ * 闪卡壁纸三级玻璃编辑浮页（Stage 2A + 2B 共享 AI/涂抹蒙版体系；
+ * 对齐上游 [AliveGroupSheet] 清爽排版，开关项下不堆砌小字备注）。
  */
 @Composable
 internal fun VivoFlashDetailSheet(
@@ -101,8 +103,11 @@ internal fun VivoFlashDetailSheet(
 
     var working by remember { mutableStateOf<VivoFlashPreset?>(null) }
     var style by remember { mutableIntStateOf(1) }
+    var area by remember { mutableIntStateOf(VivoLiquidSpec.AREA_FULL) }
     var pattern by remember { mutableStateOf(VivoFlashSpec.DEFAULT_PATTERN) }
     var photoFile by remember { mutableStateOf<String?>(null) }
+    var subjectFile by remember { mutableStateOf<String?>(null) }
+    var paintFile by remember { mutableStateOf<String?>(null) }
     var cropX by remember { mutableFloatStateOf(0.5f) }
     var cropY by remember { mutableFloatStateOf(0.5f) }
     var cropZoom by remember { mutableFloatStateOf(1f) }
@@ -111,17 +116,30 @@ internal fun VivoFlashDetailSheet(
     var aodAnimation by remember { mutableStateOf(true) }
     var cropEditing by remember { mutableStateOf(false) }
     var importing by remember { mutableStateOf(false) }
+    var segmenting by remember { mutableStateOf(false) }
+    var sessionToken by remember { mutableIntStateOf(0) }
+    var photoToken by remember { mutableIntStateOf(0) }
+
+    var maskEditorOpen by remember { mutableStateOf(false) }
+    var maskEditorPaint by remember { mutableStateOf(false) }
 
     var previewBmp by remember { mutableStateOf<ImageBitmap?>(null) }
     var styleThumbs by remember { mutableStateOf<Map<Int, ImageBitmap>>(emptyMap()) }
 
     LaunchedEffect(show, preset?.id) {
+        sessionToken++
+        photoToken++
+        importing = false
+        segmenting = false
         if (!show) return@LaunchedEffect
         val p = preset ?: return@LaunchedEffect
         working = p
         style = p.style
+        area = p.area
         pattern = p.pattern
         photoFile = p.photoFile
+        subjectFile = p.subjectFile
+        paintFile = p.paintFile
         cropX = p.cropX
         cropY = p.cropY
         cropZoom = p.cropZoom
@@ -129,6 +147,7 @@ internal fun VivoFlashDetailSheet(
         wallpaperZoom = p.wallpaperZoom
         aodAnimation = p.aodAnimation
         cropEditing = false
+        maskEditorOpen = false
     }
 
     LaunchedEffect(show) {
@@ -145,13 +164,9 @@ internal fun VivoFlashDetailSheet(
 
     LaunchedEffect(show, working?.id, photoFile) {
         if (!show) return@LaunchedEffect
-        val currentId = working?.id ?: return@LaunchedEffect
+        val current = working ?: return@LaunchedEffect
         previewBmp = withContext(Dispatchers.IO) {
-            val file: File? = if (!photoFile.isNullOrEmpty()) {
-                VivoPresetStore.photoFileOf(ctx, working!!.copy(photoFile = photoFile))
-            } else {
-                VivoFlashSpec.defaultCoverFile(ctx)
-            }
+            val file: File? = VivoPresetStore.resolvePhotoFile(ctx, VivoFlashSpec.FAMILY_FLASH, current.id, photoFile)
             file?.let { f ->
                 runCatching {
                     val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -165,8 +180,42 @@ internal fun VivoFlashDetailSheet(
                 }.getOrNull()
             }
         }
-        @Suppress("UNUSED_EXPRESSION")
-        currentId
+    }
+
+    fun triggerAiSegment(targetArea: Int? = null, fallbackAreaOnFailure: Int? = null) {
+        val p = working ?: return
+        if (segmenting || importing) return
+        val presetId = p.id
+        val capturedSession = sessionToken
+        val capturedPhoto = photoToken
+        val capturedPhotoFile = photoFile
+        segmenting = true
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                val src = VivoPresetStore.resolvePhotoFile(ctx, VivoFlashSpec.FAMILY_FLASH, presetId, capturedPhotoFile)
+                    ?: return@withContext Result.failure<Pair<String, String>>(IllegalStateException("源图片不存在"))
+                VivoSubjectSegmenter.segmentAndSave(ctx, VivoFlashSpec.FAMILY_FLASH, presetId, src, toDraft = true)
+            }
+            val stale = capturedSession != sessionToken || capturedPhoto != photoToken || working?.id != presetId
+            if (stale) {
+                res.getOrNull()?.first?.let { staleDraft ->
+                    withContext(Dispatchers.IO) {
+                        VivoPresetStore.deleteDraftFile(ctx, VivoFlashSpec.FAMILY_FLASH, presetId, staleDraft)
+                    }
+                }
+                if (capturedSession == sessionToken) segmenting = false
+                return@launch
+            }
+            segmenting = false
+            res.onSuccess { (savedName, summary) ->
+                subjectFile = savedName
+                if (targetArea != null) area = targetArea
+                Toast.makeText(ctx, summary, Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                if (fallbackAreaOnFailure != null) area = fallbackAreaOnFailure
+                Toast.makeText(ctx, err.message ?: "主体识别失败", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     val photoPicker = rememberLauncherForActivityResult(
@@ -175,19 +224,35 @@ internal fun VivoFlashDetailSheet(
         val p = working ?: return@rememberLauncherForActivityResult
         val uri = ImagePick.consume(ctx, result).firstOrNull()
             ?: return@rememberLauncherForActivityResult
+        val presetId = p.id
+        val capturedSession = sessionToken
         scope.launch {
             importing = true
             val savedName = withContext(Dispatchers.IO) {
-                VivoPresetStore.importPhoto(ctx, p.id, uri)
+                VivoPresetStore.importPhoto(ctx, presetId, uri, toDraft = true)
+            }
+            if (capturedSession != sessionToken || working?.id != presetId) {
+                if (savedName != null) {
+                    withContext(Dispatchers.IO) {
+                        VivoPresetStore.deleteDraftFile(ctx, VivoFlashSpec.FAMILY_FLASH, presetId, savedName)
+                    }
+                }
+                return@launch
             }
             importing = false
             if (savedName == null) {
                 Toast.makeText(ctx, "图片导入失败", Toast.LENGTH_SHORT).show()
             } else {
+                photoToken++
                 photoFile = savedName
+                subjectFile = null
+                paintFile = null
                 cropX = 0.5f
                 cropY = 0.5f
                 cropZoom = 1f
+                if (area == VivoLiquidSpec.AREA_SUBJECT || area == VivoLiquidSpec.AREA_BACKGROUND) {
+                    triggerAiSegment(fallbackAreaOnFailure = VivoLiquidSpec.AREA_FULL)
+                }
             }
         }
     }
@@ -196,8 +261,11 @@ internal fun VivoFlashDetailSheet(
         val base = working ?: return
         val next = base.copy(
             style = style,
+            area = area,
             pattern = pattern,
             photoFile = photoFile,
+            subjectFile = subjectFile,
+            paintFile = paintFile,
             cropX = cropX,
             cropY = cropY,
             cropZoom = cropZoom,
@@ -222,10 +290,10 @@ internal fun VivoFlashDetailSheet(
         },
         endAction = {
             IconButton(
-                enabled = !importing && working != null,
+                enabled = !importing && !segmenting && working != null,
                 onClick = { commitAndClose() },
             ) {
-                FlashSheetCheckIcon(enabled = !importing && working != null)
+                FlashSheetCheckIcon(enabled = !importing && !segmenting && working != null)
             }
         },
     ) { innerPadding ->
@@ -342,7 +410,7 @@ internal fun VivoFlashDetailSheet(
                     label = if (importing) "导入中…" else "更换照片",
                     highlighted = false,
                     glassSurface = glassSurface,
-                    enabled = !importing,
+                    enabled = !importing && !segmenting,
                     onClick = {
                         haptic()
                         photoPicker.launch(
@@ -354,7 +422,7 @@ internal fun VivoFlashDetailSheet(
                     label = if (cropEditing) "完成取景" else "调整取景",
                     highlighted = cropEditing,
                     glassSurface = glassSurface,
-                    enabled = !importing,
+                    enabled = !importing && !segmenting,
                     onClick = {
                         haptic()
                         cropEditing = !cropEditing
@@ -378,10 +446,13 @@ internal fun VivoFlashDetailSheet(
                         label = "内置壁纸",
                         highlighted = false,
                         glassSurface = glassSurface,
-                        enabled = !importing,
+                        enabled = !importing && !segmenting,
                         onClick = {
                             haptic()
+                            photoToken++
                             photoFile = null
+                            subjectFile = null
+                            paintFile = null
                             cropX = 0.5f
                             cropY = 0.5f
                             cropZoom = 1f
@@ -390,7 +461,7 @@ internal fun VivoFlashDetailSheet(
                 }
             }
 
-            // ── 设置卡片（样式下拉 + 光斑图案下拉 + 陀螺仪灵敏度 + 纯净开关，无开关下方小字备注）──
+            // ── 设置卡片（样式下拉 + 光斑图案 + 效果范围与按需编辑行 + 陀螺仪灵敏度 + 纯净开关）──
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -401,15 +472,56 @@ internal fun VivoFlashDetailSheet(
                 FlashStyleDropdownRow(
                     selectedStyle = style,
                     styleThumbs = styleThumbs,
-                    enabled = !importing,
+                    enabled = !importing && !segmenting,
                     onSelect = { style = it },
                 )
                 if (style == 3) {
                     FlashPatternDropdownRow(
                         selectedPattern = pattern,
-                        enabled = !importing,
+                        enabled = !importing && !segmenting,
                         onSelect = { pattern = it },
                     )
+                }
+                VivoAreaDropdownRow(
+                    selectedArea = area,
+                    enabled = !importing && working != null,
+                    loading = segmenting,
+                    onSelect = { nextArea ->
+                        val hasSubject = photoFile.isNullOrEmpty() || !subjectFile.isNullOrEmpty()
+                        val hasPaint = !paintFile.isNullOrEmpty()
+                        when {
+                            nextArea == VivoLiquidSpec.AREA_PAINT && !hasPaint -> {
+                                maskEditorPaint = true
+                                maskEditorOpen = true
+                            }
+                            (nextArea == VivoLiquidSpec.AREA_SUBJECT || nextArea == VivoLiquidSpec.AREA_BACKGROUND) && !hasSubject -> {
+                                triggerAiSegment(targetArea = nextArea)
+                            }
+                            else -> area = nextArea
+                        }
+                    },
+                )
+                when (area) {
+                    VivoLiquidSpec.AREA_SUBJECT, VivoLiquidSpec.AREA_BACKGROUND -> {
+                        VivoMaskNavRow(
+                            title = "修整主体",
+                            enabled = !importing && !segmenting && working != null,
+                            onClick = {
+                                maskEditorPaint = false
+                                maskEditorOpen = true
+                            },
+                        )
+                    }
+                    VivoLiquidSpec.AREA_PAINT -> {
+                        VivoMaskNavRow(
+                            title = "编辑涂抹选区",
+                            enabled = !importing && !segmenting && working != null,
+                            onClick = {
+                                maskEditorPaint = true
+                                maskEditorOpen = true
+                            },
+                        )
+                    }
                 }
                 ParallaxSliderRow(
                     title = "陀螺仪灵敏度",
@@ -442,11 +554,31 @@ internal fun VivoFlashDetailSheet(
             }
         }
     }
+
+    val cur = working
+    if (cur != null) {
+        VivoMaskEditorSheet(
+            show = maskEditorOpen,
+            family = VivoFlashSpec.FAMILY_FLASH,
+            presetId = cur.id,
+            photoFile = photoFile,
+            existingMaskFile = if (maskEditorPaint) paintFile else subjectFile,
+            isPaint = maskEditorPaint,
+            onSaved = { savedName ->
+                maskEditorOpen = false
+                if (maskEditorPaint) {
+                    paintFile = savedName
+                    area = VivoLiquidSpec.AREA_PAINT
+                } else {
+                    subjectFile = savedName
+                    if (area != VivoLiquidSpec.AREA_BACKGROUND) area = VivoLiquidSpec.AREA_SUBJECT
+                }
+            },
+            onDismiss = { maskEditorOpen = false },
+        )
+    }
 }
 
-/**
- * 「闪卡样式」下拉行与毛玻璃竖排选择弹窗（严格对齐上游 [AliveGroupSheet] 的 `AliveStyleRow`）。
- */
 @Composable
 private fun FlashStyleDropdownRow(
     selectedStyle: Int,
@@ -549,9 +681,6 @@ private fun FlashStyleDropdownRow(
     }
 }
 
-/**
- * 样式 3（斑斓光斑）专属「光斑图案」单行下拉与同款毛玻璃竖排弹窗，保持三级浮页一屏可读。
- */
 @Composable
 private fun FlashPatternDropdownRow(
     selectedPattern: String,

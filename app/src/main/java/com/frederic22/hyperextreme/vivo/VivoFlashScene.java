@@ -29,12 +29,12 @@ import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
 
 /**
- * 闪卡壁纸（FlashCard，全量 5 款光效 + 15 种光斑图案）独立 GL 场景控制器。
+ * 闪卡壁纸（FlashCard，全量 5 款光效 + 15 种光斑图案 + 4 档共享蒙版范围）独立 GL 场景控制器。
  *
  * 仅运行在独立 `:vivo_wallpaper` 进程的 GL 线程上，通过 [VivoEngineRuntime] 驱动
  * Vivo 原版 `EffectsCardPreRender` 与 `GLEffectsCardWallpaperPrePlugin`。
  */
-public final class VivoFlashScene implements AutoCloseable {
+public final class VivoFlashScene implements VivoScene {
     private static final String TAG = "VIVO_FLASH";
     private static final String BASE = "com.vivo.livewallpaper.box.personalization.";
     private static final String RENDER_PKG = "com.vivo.livewallpaper.sdk.r2d.render.";
@@ -58,6 +58,7 @@ public final class VivoFlashScene implements AutoCloseable {
 
     private VivoServiceTarget target;
     private int mode = 2;
+    private volatile boolean mainStopped;
     private volatile boolean closed;
     private volatile boolean visible;
     private volatile boolean flashReady;
@@ -85,6 +86,8 @@ public final class VivoFlashScene implements AutoCloseable {
         dim.target(initialTarget.getAodBrightness(), initialMode, false, System.nanoTime());
 
         Bitmap photo = loadPhoto(runtime, initialTarget.getPhotoPath());
+        Bitmap subject = loadMask(runtime, initialTarget.getSubjectPath(), initialTarget.getPhotoPath().isEmpty(), false);
+        Bitmap paint = loadMask(runtime, initialTarget.getPaintPath(), initialTarget.getPhotoPath().isEmpty(), true);
         try {
             Object settings = api.make(RENDER_PKG + "b", new Class<?>[0]);
             api.set(settings, "designWidth", width);
@@ -135,7 +138,8 @@ public final class VivoFlashScene implements AutoCloseable {
 
             VivoPhotoViewport vp = new VivoPhotoViewport();
             vp.restore(initialTarget.getCropX(), initialTarget.getCropY(), initialTarget.getCropZoom());
-            layer = new FlashTextureLayer(api, render, width, height, photo, vp, displayP3);
+            boolean backgroundArea = initialTarget.getArea() == VivoLiquidSpec.AREA_BACKGROUND;
+            layer = new FlashTextureLayer(api, render, width, height, photo, subject, paint, vp, backgroundArea, displayP3);
             layerContract = layer.proxy;
             Class<?> layerType = api.type("com.android.systemui.plugins.IVAGLayer");
 
@@ -166,6 +170,7 @@ public final class VivoFlashScene implements AutoCloseable {
             api.set(config, "a", 1);
             api.set(config, "b", false);
             api.set(config, "isPreview", true);
+            layer.bindLiveFlashMask(api, controller, initialTarget.getArea());
             api.set(controller, "i", true);
             api.call(controller, "b", new Class<?>[]{int.class, int.class}, width, height);
 
@@ -176,18 +181,21 @@ public final class VivoFlashScene implements AutoCloseable {
             throw e;
         } finally {
             photo.recycle();
+            if (subject != null) subject.recycle();
+            if (paint != null) paint.recycle();
         }
     }
 
     private static String buildEngineJson(VivoServiceTarget t) throws Exception {
+        boolean hasDoodled = !t.getPaintPath().isEmpty() || t.getPhotoPath().isEmpty();
         return new JSONObject()
             .put("service", "com.vivo.livewallpaper.box.wallpaper.FlashCard")
             .put("effectType", t.getStyle())
-            .put("effectArea", 4) // Stage 2A：整张壁纸生效（Stage 2B 扩展主体/涂抹蒙版）
+            .put("effectArea", t.getArea())
             .put("refractionGear", 1)
             .put("patternStyle", t.getPattern())
             .put("subjectState", true)
-            .put("hasDoodled", false)
+            .put("hasDoodled", hasDoodled)
             .toString();
     }
 
@@ -215,12 +223,37 @@ public final class VivoFlashScene implements AutoCloseable {
         }
     }
 
+    private static Bitmap loadMask(VivoEngineRuntime runtime, String path, boolean defaultPhoto, boolean isPaint) {
+        if (path != null && !path.isEmpty()) {
+            File f = new File(path);
+            if (f.isFile() && f.length() > 0L) {
+                Bitmap b = BitmapFactory.decodeFile(f.getAbsolutePath());
+                if (b != null) return b;
+            }
+        }
+        if (!defaultPhoto) return null;
+        String asset = isPaint ? "vivo/default/flash-doodle.png" : "vivo/default/flash-mask.png";
+        try (InputStream in = runtime.getAssets().open(asset)) {
+            Bitmap b = BitmapFactory.decodeStream(in);
+            if (b == null) return null;
+            if (isPaint && b.getWidth() == 1080 && b.getHeight() == 3600) {
+                Bitmap cropped = Bitmap.createBitmap(b, 0, 1200, 1080, 2400);
+                b.recycle();
+                return cropped;
+            }
+            return b;
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
     private Object bean(String type, String json) throws Exception {
         Object result = api.type("e3.l").getMethod("a", String.class, Class.class).invoke(null, json, api.type(type));
         if (result == null) throw new IllegalArgumentException("Invalid Vivo bean: " + type);
         return result;
     }
 
+    @Override
     public void setVisible(boolean value) {
         if (closed) return;
         if (visibilitySet && visible == value) {
@@ -237,12 +270,12 @@ public final class VivoFlashScene implements AutoCloseable {
         if (value) invalidate.run();
     }
 
+    @Override
     public void setMusicYielded(boolean yielded) {
         if (closed || musicYielded == yielded) return;
         long now = System.nanoTime();
         musicYielded = yielded;
         if (yielded && mode != 2) {
-            // 音乐锁屏/AOD 让路期间：立刻中止缩放与自定义曝光补帧，彻底避免干扰系统原生息屏压暗
             zoom.pause();
             dim.target(0f, mode, false, now);
             dim.pause();
@@ -254,12 +287,12 @@ public final class VivoFlashScene implements AutoCloseable {
         if (!yielded && visible) invalidate.run();
     }
 
+    @Override
     public void setMode(int nextMode, boolean animate) {
         if (closed) return;
         long now = System.nanoTime();
         mode = nextMode;
         if (musicYielded && nextMode != 2) {
-            // 音乐锁屏期间按电源键切 AOD/锁屏：静默同步状态、禁用自定义曝光倍率，不启动缩放/亮度动画
             zoom.mode(nextMode, false, now);
             dim.target(0f, nextMode, false, now);
             updateAnimation();
@@ -271,7 +304,7 @@ public final class VivoFlashScene implements AutoCloseable {
         if (visible) invalidate.run();
     }
 
-    /** 仅更新裁剪/灵敏度/三态缩放/AOD 开关与亮度，无需重建 GL 场景。 */
+    @Override
     public void updateTuning(VivoServiceTarget next) throws Exception {
         if (closed) return;
         long now = System.nanoTime();
@@ -287,6 +320,7 @@ public final class VivoFlashScene implements AutoCloseable {
             vp.restore(next.getCropX(), next.getCropY(), next.getCropZoom());
             layer.crop(vp);
             api.call(controller, "e", new Class<?>[]{api.type("com.android.systemui.plugins.IVAGLayer")}, layerContract);
+            layer.bindLiveFlashMask(api, controller, next.getArea());
         }
         if (zoomChanged) {
             zoom.enabled(next.getWallpaperZoom(), mode, now);
@@ -305,6 +339,7 @@ public final class VivoFlashScene implements AutoCloseable {
         if (visible) invalidate.run();
     }
 
+    @Override
     public boolean shouldKeepAnimating() {
         if (closed || !visible) return false;
         if (musicYielded && mode != 2) return false;
@@ -348,6 +383,7 @@ public final class VivoFlashScene implements AutoCloseable {
         });
     }
 
+    @Override
     public void drawAt(long now) throws Exception {
         if (closed) return;
         drain();
@@ -400,30 +436,44 @@ public final class VivoFlashScene implements AutoCloseable {
     }
 
     @Override
-    public void close() {
-        if (closed) return;
+    public void prepareStopOnMain() {
         visible = false;
-        FutureTask<Void> shutdown = new FutureTask<>(() -> {
+        flashReady = false;
+        if (mainStopped) return;
+        mainStopped = true;
+        main.removeCallbacksAndMessages(null);
+        try {
             if (controller != null) {
                 stopControllerOnMain();
                 if (plugin != null) api.call(plugin, "stopDraw");
             }
-            return null;
-        });
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            shutdown.run();
-        } else {
-            main.post(shutdown);
-        }
-        try {
-            shutdown.get(3, TimeUnit.SECONDS);
-            FutureTask<Void> barrier = new FutureTask<>(() -> null);
-            main.post(barrier);
-            barrier.get(3, TimeUnit.SECONDS);
-            drain();
         } catch (Exception e) {
-            Log.w(TAG, "Vivo flash release incomplete", e);
+            Log.w(TAG, "Vivo flash prepareStopOnMain failed", e);
         }
+    }
+
+    @Override
+    public void close() {
+        if (closed) return;
+        visible = false;
+        flashReady = false;
+        if (!mainStopped) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                prepareStopOnMain();
+            } else {
+                FutureTask<Void> shutdown = new FutureTask<>(() -> {
+                    prepareStopOnMain();
+                    return null;
+                });
+                main.post(shutdown);
+                try {
+                    shutdown.get(3, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    Log.w(TAG, "Vivo flash release incomplete", e);
+                }
+            }
+        }
+        drain();
         closed = true;
         main.removeCallbacksAndMessages(null);
         glTasks.clear();
@@ -437,15 +487,19 @@ public final class VivoFlashScene implements AutoCloseable {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
     }
 
-    /** 极简 IVAGLayer 纹理协议实现（Stage 2A 整图闪卡专用）。 */
+    /** 闪卡壁纸 IVAGLayer 纹理协议实现（支持主体/背景/涂抹/整图 4 档蒙版）。 */
     private static final class FlashTextureLayer implements InvocationHandler, AutoCloseable {
         final Object proxy;
         private final List<Integer> images = new ArrayList<>(1);
         private final List<Size> sizes = new ArrayList<>(1);
         private final List<Rect> crops = new ArrayList<>(1);
-        private final List<Integer> owned = new ArrayList<>(1);
+        private final List<Integer> owned = new ArrayList<>(3);
         private final HashMap<Integer, Object> values = new HashMap<>();
         private final Size screen;
+        private final int subjectTex;
+        private final int doodleTex;
+        private final Size subjectSize;
+        private final Size doodleSize;
 
         FlashTextureLayer(
             VivoCalls api,
@@ -453,7 +507,10 @@ public final class VivoFlashScene implements AutoCloseable {
             int width,
             int height,
             Bitmap photo,
+            Bitmap mask,
+            Bitmap painted,
             VivoPhotoViewport viewport,
+            boolean background,
             boolean displayP3
         ) throws Exception {
             this.screen = new Size(width, height);
@@ -461,16 +518,37 @@ public final class VivoFlashScene implements AutoCloseable {
                 Bitmap upload = VivoColorSpace.convert(photo, displayP3);
                 int texId;
                 try {
-                    Object texture = api.call(render, "loadTexture", new Class<?>[]{Bitmap.class}, upload);
-                    texId = (Integer) api.get(texture, "a");
-                    if (texId <= 0) throw new IllegalStateException("Vivo texture upload failed");
+                    texId = uploadTexture(api, render, upload);
                 } finally {
                     if (upload != photo) upload.recycle();
                 }
-                owned.add(texId);
                 images.add(texId);
                 sizes.add(new Size(photo.getWidth(), photo.getHeight()));
                 crop(viewport);
+
+                int rawMask = mask == null ? 0 : uploadTexture(api, render, mask);
+                if (background && mask != null) {
+                    Bitmap inverse = mask.copy(Bitmap.Config.ARGB_8888, true);
+                    try {
+                        int mw = inverse.getWidth();
+                        int mh = inverse.getHeight();
+                        int[] pixels = new int[mw * mh];
+                        inverse.getPixels(pixels, 0, mw, 0, 0, mw, mh);
+                        for (int i = 0; i < pixels.length; i++) {
+                            pixels[i] = 0xff000000 | (~pixels[i] & 0xffffff);
+                        }
+                        inverse.setPixels(pixels, 0, mw, 0, 0, mw, mh);
+                        subjectTex = uploadTexture(api, render, inverse);
+                    } finally {
+                        inverse.recycle();
+                    }
+                } else {
+                    subjectTex = rawMask;
+                }
+                doodleTex = painted == null ? rawMask : uploadTexture(api, render, painted);
+                subjectSize = mask == null ? screen : new Size(mask.getWidth(), mask.getHeight());
+                doodleSize = painted == null ? subjectSize : new Size(painted.getWidth(), painted.getHeight());
+
                 values.put(10, 0);
                 values.put(11, 1001);
                 values.put(12, 0);
@@ -480,6 +558,23 @@ public final class VivoFlashScene implements AutoCloseable {
                 close();
                 throw e;
             }
+        }
+
+        private int uploadTexture(VivoCalls api, Object render, Bitmap image) throws Exception {
+            Object texture = api.call(render, "loadTexture", new Class<?>[]{Bitmap.class}, image);
+            int id = (Integer) api.get(texture, "a");
+            if (id <= 0) throw new IllegalStateException("Vivo texture upload failed");
+            owned.add(id);
+            return id;
+        }
+
+        void bindLiveFlashMask(VivoCalls api, Object controller, int area) throws Exception {
+            int id = (area == VivoLiquidSpec.AREA_PAINT) ? doodleTex : subjectTex;
+            if (id == 0) return;
+            List<?> entries = (List<?>) api.get(api.get(controller, "b"), "c");
+            if (entries == null || entries.size() < 2) return;
+            Object texture = api.call(api.get(entries.get(1), "a"), "getTexture");
+            api.set(texture, "a", id);
         }
 
         void crop(VivoPhotoViewport viewport) {
@@ -516,13 +611,13 @@ public final class VivoFlashScene implements AutoCloseable {
                 case "getInScreenSize":
                 case "getOutScreenSize":
                 case "getOutFboSize": return screen;
-                case "getMaskTexId": return 0;
-                case "getMaskTexIds": return Collections.nCopies(images.size(), 0);
-                case "getMaskTexSize": return screen;
-                case "getMaskTexFromRect": return new Rect(0, 0, screen.getWidth(), screen.getHeight());
-                case "getDoodleMaskTexId": return 0;
-                case "getDoodleMaskTexSize": return screen;
-                case "getDoodleMaskTexFromRect": return new Rect(0, 0, screen.getWidth(), screen.getHeight());
+                case "getMaskTexId": return subjectTex;
+                case "getMaskTexIds": return Collections.nCopies(images.size(), subjectTex);
+                case "getMaskTexSize": return subjectSize;
+                case "getMaskTexFromRect": return new Rect(0, 0, subjectSize.getWidth(), subjectSize.getHeight());
+                case "getDoodleMaskTexId": return doodleTex;
+                case "getDoodleMaskTexSize": return doodleSize;
+                case "getDoodleMaskTexFromRect": return new Rect(0, 0, doodleSize.getWidth(), doodleSize.getHeight());
                 case "getExpandStatus": return Collections.nCopies(images.size(), 0);
                 case "getExpandTexs": return Collections.nCopies(images.size(), 0);
                 case "getExpandTexSizes": return sizes;

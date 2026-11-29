@@ -1,6 +1,7 @@
 package com.frederic22.hyperextreme.vivo
 
 import android.app.KeyguardManager
+import android.app.WallpaperManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -12,37 +13,67 @@ import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLExt
 import android.opengl.EGLSurface
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.PowerManager
+import android.os.Process
 import android.service.wallpaper.WallpaperService
 import android.util.Log
 import android.view.Choreographer
 import android.view.Display
+import android.view.MotionEvent
 import android.view.SurfaceHolder
+import android.view.ViewConfiguration
+import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.hypot
 
 /**
- * 独立 `:vivo_wallpaper` 进程的动态壁纸服务（Stage 2A：闪卡壁纸全量 5 款；Stage 2B 复用接入液态壁纸）。
+ * 独立 `:vivo_wallpaper` 进程的动态壁纸服务（闪卡壁纸 5 款 + 液态壁纸 4 款共用承载）。
  *
- * 严格遵循独立进程与零污染原则：
+ * 稳定性与隔离保证：
  * - 运行在 `android:process=":vivo_wallpaper"`，不注入 SystemUI、不碰现有 3 条壁纸链；
- * - 不可见时绝不 `eglSwapBuffers`，并自动注销陀螺仪监听；
- * - 接收 SystemUI 侧 `Coexist` 音乐锁屏广播（[VivoPresetStore.ACTION_VIVO_COEXIST]），
- *   音乐锁屏激活期间暂停传感器与动画，退出或解锁立即恢复。
+ * - 严格按 `WallpaperService.Engine#getWallpaperFlags()`（API 34+）区分锁屏/桌面双 Engine 归属，
+ *   仅由实际承载锁屏的非预览 Engine 发布选区、景深与 AOD 激活态，杜绝双 Engine 互覆；
+ * - 所有对外状态广播携带可单调推进的跨进程代际（[advanceGeneration] / [currentGeneration]）与单调序号，并受签名权限 [VivoPresetStore.PERM_VIVO_BRIDGE] 保护；
+ * - `onDestroy()` / `onSurfaceDestroyed()` 单向先在主线程停控与注销传感器，再在 GL 线程屏障释放场景与 EGL，彻底消除死锁与无 context 删 GL 资源；
+ * - EGL 初始化失败回滚并配对 `eglTerminate()`，绝不以 `check()` 崩溃壁纸进程。
  */
 class VivoWallpaperService : WallpaperService() {
 
+    companion object {
+        private val sharedGeneration = AtomicLong(System.currentTimeMillis())
+        private val activeNonPreviewEngines = AtomicInteger(0)
+        private val sharedTouchMapRevision = AtomicLong(0L)
+        private val sharedSnapshotSeq = AtomicLong(0L)
+        private val sharedDesktopTapSeq = AtomicLong(0L)
+
+        private fun currentGeneration(hint: Long = 0L): Long {
+            if (hint <= 0L) return sharedGeneration.get()
+            return sharedGeneration.updateAndGet { prev -> maxOf(prev, hint) }
+        }
+
+        private fun advanceGeneration(hint: Long = 0L): Long {
+            val floor = maxOf(hint, System.currentTimeMillis())
+            return sharedGeneration.updateAndGet { prev ->
+                if (floor > prev) floor else prev + 1L
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
-        // 提前在后台线程准备隔离运行时，缩短首帧启动时间
         VivoEngineRuntime.prepare(this)
     }
 
-    override fun onCreateEngine(): Engine = VivoFlashEngine()
+    override fun onCreateEngine(): Engine = VivoEngine()
 
-    private inner class VivoFlashEngine : Engine(), DisplayManager.DisplayListener {
+    private inner class VivoEngine : Engine(), DisplayManager.DisplayListener {
 
         private val tag = "VIVO_WP"
         private val thread = HandlerThread("he-vivo-wp").apply { start() }
@@ -54,7 +85,8 @@ class VivoWallpaperService : WallpaperService() {
         private var config: EGLConfig? = null
         private var eglSurface: EGLSurface? = null
 
-        private var scene: VivoFlashScene? = null
+        @Volatile private var sceneRef: VivoScene? = null
+        private var scene: VivoScene? = null
         private var activeTarget: VivoServiceTarget? = null
         private var loadedStamp = Long.MIN_VALUE
 
@@ -67,14 +99,30 @@ class VivoWallpaperService : WallpaperService() {
         private var dirty = true
         private var currentMode = 2
         private var musicCoverActive = false
+        @Volatile private var seenLockscreenVisibility = false
+
+        private var desktopDownX = 0f
+        private var desktopDownY = 0f
+        private var desktopDownTime = 0L
+        private var desktopDragCancelled = false
+        private val desktopTouchSlop by lazy {
+            ViewConfiguration.get(this@VivoWallpaperService).scaledTouchSlop.toFloat()
+        }
+
+        private var lastDepthAnimating: Boolean? = null
+        private val depthSettleCheck = Runnable {
+            if (!destroyed) syncDepthAnimatingState(force = false)
+        }
 
         private val powerManager by lazy { getSystemService(PowerManager::class.java) }
         private val keyguardManager by lazy { getSystemService(KeyguardManager::class.java) }
         private val displayManager by lazy { getSystemService(DisplayManager::class.java) }
 
-        private val receiver = object : BroadcastReceiver() {
+        /** 受签名权限保护的模块/SystemUI 控制广播接收器（与系统生命周期广播严格分离）。 */
+        private val controlReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 val action = intent?.action ?: return
+                if (!isTrustedBridgeSender(this)) return
                 gl?.post {
                     if (destroyed) return@post
                     when (action) {
@@ -86,12 +134,58 @@ class VivoWallpaperService : WallpaperService() {
                             if (musicCoverActive != on) {
                                 musicCoverActive = on
                                 scene?.setMusicYielded(on)
-                                if (!on && visible) {
+                                syncDepthAnimatingState(force = false)
+                                if (on && currentMode != 2) {
+                                    cancelFrame()
+                                } else if (!on && visible) {
                                     dirty = true
                                     scheduleFrame()
                                 }
                             }
                         }
+                        VivoPresetStore.ACTION_VIVO_LIQUID_TAP -> {
+                            if (!isLockscreenEngine()) return@post
+                            if (!visible || musicCoverActive) return@post
+                            if (currentMode == 0 && powerManager?.isInteractive == true) {
+                                updateMode(inferMode(), animate = false)
+                            }
+                            if (currentMode == 0) return@post
+                            val x = intent.getFloatExtra(VivoPresetStore.EXTRA_TAP_X, -1f)
+                            val y = intent.getFloatExtra(VivoPresetStore.EXTRA_TAP_Y, -1f)
+                            val rev = intent.getLongExtra(VivoPresetStore.EXTRA_TAP_REVISION, -1L)
+                            val latestRev = sharedTouchMapRevision.get()
+                            if (x in 0f..1f && y in 0f..1f && (rev < 0L || latestRev <= 0L || rev == latestRev)) {
+                                val sc = scene ?: return@post
+                                sc.onTouch(MotionEvent.ACTION_DOWN, x, y)
+                                sc.onTouch(MotionEvent.ACTION_UP, x, y)
+                                syncDepthAnimatingState(force = true)
+                                dirty = true
+                                if (surfaceReady) scheduleFrame()
+                            }
+                        }
+                        VivoPresetStore.ACTION_VIVO_SYNC_REQUEST -> {
+                            if (isLockscreenEngine()) {
+                                val curTarget = activeTarget
+                                val curScene = scene
+                                if (curTarget != null && curScene != null) {
+                                    publishLockscreenSnapshots(curScene, curTarget)
+                                } else {
+                                    publishDisabledSnapshots()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /** 系统生命周期广播接收器（不附带自定义签名权限）。 */
+        private val systemReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                gl?.post {
+                    if (destroyed) return@post
+                    when (action) {
                         Intent.ACTION_SCREEN_OFF -> updateMode(0, animate = true)
                         Intent.ACTION_USER_PRESENT -> updateMode(2, animate = true)
                         Intent.ACTION_SCREEN_ON -> {
@@ -118,35 +212,172 @@ class VivoWallpaperService : WallpaperService() {
             }.onFailure {
                 Log.w(tag, "Vivo render frame error", it)
             }
+            syncDepthAnimatingState(force = false)
             if (sc.shouldKeepAnimating() || dirty) {
                 scheduleFrame()
             }
         }
 
+        private fun isTrustedBridgeSender(receiver: BroadcastReceiver): Boolean {
+            if (Build.VERSION.SDK_INT < 34) return true
+            val uid = runCatching { receiver.sentFromUid }.getOrDefault(-1)
+            if (uid == Process.myUid() || uid == Process.SYSTEM_UID || uid == Process.ROOT_UID) {
+                return true
+            }
+            val pkg = runCatching { receiver.sentFromPackage }.getOrNull()
+            return pkg == packageName || pkg == "com.android.systemui"
+        }
+
+        private fun isLockscreenEngine(): Boolean {
+            if (isPreview) return false
+            if (Build.VERSION.SDK_INT >= 34) {
+                val flags = runCatching { wallpaperFlags }.getOrDefault(0)
+                if (flags != 0) {
+                    return (flags and WallpaperManager.FLAG_LOCK) != 0
+                }
+            }
+            return seenLockscreenVisibility || activeNonPreviewEngines.get() <= 1
+        }
+
+        private fun isDesktopEngine(): Boolean {
+            if (isPreview) return false
+            if (Build.VERSION.SDK_INT >= 34) {
+                val flags = runCatching { wallpaperFlags }.getOrDefault(0)
+                if (flags != 0) {
+                    return (flags and WallpaperManager.FLAG_SYSTEM) != 0
+                }
+            }
+            return true
+        }
+
         override fun onCreate(surfaceHolder: SurfaceHolder) {
             super.onCreate(surfaceHolder)
+            if (!isPreview) {
+                activeNonPreviewEngines.incrementAndGet()
+                advanceGeneration()
+            }
+            setTouchEventsEnabled(true)
             currentMode = inferMode()
-            val filter = IntentFilter().apply {
+            val controlFilter = IntentFilter().apply {
                 addAction(VivoPresetStore.ACTION_VIVO_RELOAD)
                 addAction(VivoPresetStore.ACTION_VIVO_COEXIST)
+                addAction(VivoPresetStore.ACTION_VIVO_LIQUID_TAP)
+                addAction(VivoPresetStore.ACTION_VIVO_SYNC_REQUEST)
+            }
+            val sysFilter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_USER_PRESENT)
             }
             runCatching {
-                registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
-            }
+                registerReceiver(
+                    controlReceiver,
+                    controlFilter,
+                    VivoPresetStore.PERM_VIVO_BRIDGE,
+                    null,
+                    Context.RECEIVER_EXPORTED,
+                )
+            }.onFailure { Log.e(tag, "Failed to register controlReceiver", it) }
+            runCatching {
+                registerReceiver(systemReceiver, sysFilter, Context.RECEIVER_EXPORTED)
+            }.onFailure { Log.e(tag, "Failed to register systemReceiver", it) }
             runCatching {
                 displayManager?.registerDisplayListener(this, gl)
             }
-            gl?.post { choreographer = Choreographer.getInstance() }
+            gl?.post {
+                choreographer = Choreographer.getInstance()
+                if (!isPreview) {
+                    VivoPresetStore.requestSystemUiCoexistState(this@VivoWallpaperService)
+                }
+            }
+        }
+
+        override fun onTouchEvent(event: MotionEvent?) {
+            val e = event ?: return
+            val action = e.actionMasked
+            if (action != MotionEvent.ACTION_DOWN &&
+                action != MotionEvent.ACTION_MOVE &&
+                action != MotionEvent.ACTION_UP &&
+                action != MotionEvent.ACTION_CANCEL
+            ) return
+            // 主线程仅拷贝原始坐标与时间戳，在 GL 线程使用当前成对 screenW/screenH 归一化
+            val rawX = e.x
+            val rawY = e.y
+            val downTime = e.downTime
+            val eventTime = e.eventTime
+            gl?.post {
+                if (destroyed || !visible || currentMode == 0 || (musicCoverActive && currentMode != 2)) return@post
+                val w = screenW
+                val h = screenH
+                if (w <= 0 || h <= 0) return@post
+                val sc = scene ?: return@post
+                val tgt = activeTarget
+                val nx = (rawX / w.toFloat()).coerceIn(0f, 1f)
+                val ny = (rawY / h.toFloat()).coerceIn(0f, 1f)
+                if (isDesktopEngine() && currentMode == 2 && tgt?.family == VivoFlashSpec.FAMILY_LIQUID) {
+                    when (action) {
+                        MotionEvent.ACTION_DOWN -> {
+                            desktopDownX = rawX
+                            desktopDownY = rawY
+                            desktopDownTime = downTime
+                            desktopDragCancelled = false
+                            val hit = sc.hitLiquidRegion(nx, ny)
+                            VivoPresetStore.notifySystemUiDesktopTap(
+                                ctx = this@VivoWallpaperService,
+                                suppress = hit,
+                                downTime = downTime,
+                                eventTime = eventTime,
+                                tapSeq = sharedDesktopTapSeq.incrementAndGet(),
+                                processGen = currentGeneration(tgt.targetGen),
+                                seq = sharedSnapshotSeq.incrementAndGet(),
+                            )
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            if (!desktopDragCancelled && hypot(rawX - desktopDownX, rawY - desktopDownY) > desktopTouchSlop) {
+                                desktopDragCancelled = true
+                                VivoPresetStore.notifySystemUiDesktopTap(
+                                    ctx = this@VivoWallpaperService,
+                                    suppress = false,
+                                    downTime = desktopDownTime,
+                                    eventTime = eventTime,
+                                    tapSeq = sharedDesktopTapSeq.incrementAndGet(),
+                                    processGen = currentGeneration(tgt.targetGen),
+                                    seq = sharedSnapshotSeq.incrementAndGet(),
+                                )
+                            }
+                        }
+                        MotionEvent.ACTION_CANCEL -> {
+                            desktopDragCancelled = true
+                            VivoPresetStore.notifySystemUiDesktopTap(
+                                ctx = this@VivoWallpaperService,
+                                suppress = false,
+                                downTime = desktopDownTime,
+                                eventTime = eventTime,
+                                tapSeq = sharedDesktopTapSeq.incrementAndGet(),
+                                processGen = currentGeneration(tgt.targetGen),
+                                seq = sharedSnapshotSeq.incrementAndGet(),
+                            )
+                        }
+                    }
+                }
+                sc.onTouch(action, nx, ny)
+                syncDepthAnimatingState(force = false)
+                if (surfaceReady) {
+                    dirty = true
+                    scheduleFrame()
+                }
+            }
         }
 
         override fun onSurfaceCreated(holder: SurfaceHolder) {
             super.onSurfaceCreated(holder)
             gl?.post {
                 if (destroyed) return@post
-                initEglIfNeeded()
+                if (!initEglIfNeeded()) {
+                    surfaceReady = false
+                    cancelFrame()
+                    return@post
+                }
                 createWindowSurface(holder)
             }
         }
@@ -158,8 +389,20 @@ class VivoWallpaperService : WallpaperService() {
                 val sizeChanged = width != screenW || height != screenH
                 screenW = width
                 screenH = height
-                initEglIfNeeded()
+                if (!initEglIfNeeded()) {
+                    surfaceReady = false
+                    cancelFrame()
+                    return@post
+                }
                 if (eglSurface == null || sizeChanged) {
+                    if (sizeChanged && scene != null && eglSurface != null) {
+                        val d = display
+                        val es = eglSurface
+                        val c = context
+                        if (d != null && es != null && c != null && EGL14.eglMakeCurrent(d, es, es, c)) {
+                            closeScene()
+                        }
+                    }
                     createWindowSurface(holder)
                 }
                 surfaceReady = eglSurface != null && width > 0 && height > 0
@@ -167,6 +410,8 @@ class VivoWallpaperService : WallpaperService() {
                     reloadConfigIfNeeded(force = sizeChanged || scene == null)
                     dirty = true
                     if (visible) scheduleFrame()
+                } else {
+                    cancelFrame()
                 }
             }
         }
@@ -181,17 +426,36 @@ class VivoWallpaperService : WallpaperService() {
         }
 
         override fun onSurfaceDestroyed(holder: SurfaceHolder) {
-            gl?.post {
+            // 先在主线程单向停止控制器与传感器，再在 GL 线程屏障内释放场景与销毁 Surface（无死锁、无游离 GL 删资源）
+            sceneRef?.prepareStopOnMain()
+            val barrier = CountDownLatch(1)
+            val posted = gl?.post {
                 surfaceReady = false
                 cancelFrame()
-                scene?.setVisible(false)
+                gl?.removeCallbacks(depthSettleCheck)
+                val d = display
+                val es = eglSurface
+                val c = context
+                if (d != null && es != null && c != null && EGL14.eglMakeCurrent(d, es, es, c)) {
+                    closeScene()
+                } else {
+                    scene = null
+                    sceneRef = null
+                }
                 destroyWindowSurface()
+                barrier.countDown()
+            } == true
+            if (posted) {
+                runCatching { barrier.await(2, TimeUnit.SECONDS) }
             }
             super.onSurfaceDestroyed(holder)
         }
 
         override fun onVisibilityChanged(visible: Boolean) {
             super.onVisibilityChanged(visible)
+            if (visible && !isPreview && keyguardManager?.isKeyguardLocked == true) {
+                seenLockscreenVisibility = true
+            }
             gl?.post {
                 if (destroyed) return@post
                 this.visible = visible
@@ -203,11 +467,13 @@ class VivoWallpaperService : WallpaperService() {
                     }
                     reloadConfigIfNeeded(force = false)
                     scene?.setVisible(true)
+                    syncDepthAnimatingState(force = true)
                     dirty = true
-                    if (surfaceReady) scheduleFrame()
+                    if (surfaceReady && !(musicCoverActive && currentMode != 2)) scheduleFrame()
                 } else {
                     cancelFrame()
                     scene?.setVisible(false)
+                    syncDepthAnimatingState(force = false)
                 }
             }
         }
@@ -260,19 +526,42 @@ class VivoWallpaperService : WallpaperService() {
         }
 
         override fun onDestroy() {
-            runCatching { unregisterReceiver(receiver) }
+            runCatching { unregisterReceiver(controlReceiver) }
+            runCatching { unregisterReceiver(systemReceiver) }
             runCatching { displayManager?.unregisterDisplayListener(this) }
-            val done = java.util.concurrent.CountDownLatch(1)
-            gl?.post {
+            // 单向销毁协议：先在主线程停控并注销传感器，再阻塞等 GL 线程释放场景与 EGL，彻底消除 AB-BA 死锁
+            sceneRef?.prepareStopOnMain()
+            val wasLockOwner = isLockscreenEngine()
+            val done = CountDownLatch(1)
+            val posted = gl?.post {
                 destroyed = true
                 visible = false
                 surfaceReady = false
                 cancelFrame()
-                closeScene()
+                gl?.removeCallbacks(depthSettleCheck)
+                if (!isPreview) {
+                    val remaining = activeNonPreviewEngines.decrementAndGet().coerceAtLeast(0)
+                    if (remaining == 0) activeNonPreviewEngines.set(0)
+                    if (wasLockOwner || remaining == 0) {
+                        sharedTouchMapRevision.set(0L)
+                        publishDisabledSnapshots()
+                    }
+                }
+                val d = display
+                val es = eglSurface
+                val c = context
+                if (d != null && es != null && c != null && EGL14.eglMakeCurrent(d, es, es, c)) {
+                    closeScene()
+                } else {
+                    scene = null
+                    sceneRef = null
+                }
                 destroyEgl()
                 done.countDown()
+            } == true
+            if (posted) {
+                runCatching { done.await(3, TimeUnit.SECONDS) }
             }
-            runCatching { done.await(3, TimeUnit.SECONDS) }
             gl = null
             thread.quitSafely()
             super.onDestroy()
@@ -297,16 +586,130 @@ class VivoWallpaperService : WallpaperService() {
             if (currentMode == nextMode) return
             currentMode = nextMode
             if (musicCoverActive && nextMode != 2) {
-                // 音乐锁屏让路期间进入 AOD / 锁屏：静默同步状态、停止挂帧，避免干扰系统原生息屏压暗
                 cancelFrame()
                 scene?.setMode(nextMode, false)
+                syncDepthAnimatingState(force = false)
                 return
             }
             scene?.setMode(nextMode, animate)
+            syncDepthAnimatingState(force = nextMode == 1)
             if (visible && surfaceReady) {
                 dirty = true
                 scheduleFrame()
             }
+        }
+
+        private fun publishLockscreenSnapshots(created: VivoScene, target: VivoServiceTarget) {
+            if (!isLockscreenEngine()) return
+            val gen = advanceGeneration(target.targetGen)
+            val aodSeq = sharedSnapshotSeq.incrementAndGet()
+            VivoPresetStore.notifySystemUiAodConfig(
+                ctx = this@VivoWallpaperService,
+                active = true,
+                aodBrightness = target.aodBrightness,
+                processGen = gen,
+                seq = aodSeq,
+            )
+            val rev = sharedTouchMapRevision.incrementAndGet()
+            val map = if (target.family == VivoFlashSpec.FAMILY_LIQUID) {
+                runCatching { created.buildTouchMap() }.getOrNull()
+            } else {
+                null
+            }
+            VivoPresetStore.notifySystemUiTouchMap(
+                ctx = this@VivoWallpaperService,
+                map = map,
+                revision = rev,
+                processGen = gen,
+                seq = sharedSnapshotSeq.incrementAndGet(),
+            )
+            publishDepthState(target, created.isLiquidAnimating())
+        }
+
+        private fun publishDisabledSnapshots() {
+            if (isPreview) return
+            val gen = advanceGeneration()
+            VivoPresetStore.notifySystemUiAodConfig(
+                ctx = this@VivoWallpaperService,
+                active = false,
+                aodBrightness = 0f,
+                processGen = gen,
+                seq = sharedSnapshotSeq.incrementAndGet(),
+            )
+            VivoPresetStore.notifySystemUiTouchMap(
+                ctx = this@VivoWallpaperService,
+                map = null,
+                revision = sharedTouchMapRevision.incrementAndGet(),
+                processGen = gen,
+                seq = sharedSnapshotSeq.incrementAndGet(),
+            )
+            VivoPresetStore.notifySystemUiDesktopTap(
+                ctx = this@VivoWallpaperService,
+                suppress = false,
+                downTime = 0L,
+                eventTime = 0L,
+                tapSeq = sharedDesktopTapSeq.incrementAndGet(),
+                processGen = gen,
+                seq = sharedSnapshotSeq.incrementAndGet(),
+            )
+            VivoPresetStore.notifySystemUiLiquidDepth(
+                ctx = this@VivoWallpaperService,
+                active = false,
+                processGen = gen,
+                seq = sharedSnapshotSeq.incrementAndGet(),
+            )
+        }
+
+        private fun publishDepthState(target: VivoServiceTarget?, animating: Boolean) {
+            if (!isLockscreenEngine()) return
+            val gen = currentGeneration(target?.targetGen ?: 0L)
+            val depthFile = target?.depthSubjectPath?.takeIf { it.isNotEmpty() }?.let { File(it) }
+            val active = target != null &&
+                target.family == VivoFlashSpec.FAMILY_LIQUID &&
+                target.depthEnabled &&
+                depthFile != null &&
+                depthFile.isFile &&
+                depthFile.length() > 0L
+            lastDepthAnimating = animating
+            val seq = sharedSnapshotSeq.incrementAndGet()
+            if (!active) {
+                VivoPresetStore.notifySystemUiLiquidDepth(
+                    ctx = this@VivoWallpaperService,
+                    active = false,
+                    processGen = gen,
+                    seq = seq,
+                )
+                return
+            }
+            val t = target
+            val stamp = depthFile.lastModified() xor t.stamp
+            VivoPresetStore.notifySystemUiLiquidDepth(
+                ctx = this@VivoWallpaperService,
+                active = true,
+                presetId = t.presetId,
+                stamp = stamp,
+                area = t.area,
+                cropX = t.cropX,
+                cropY = t.cropY,
+                cropZoom = t.cropZoom,
+                wallpaperZoom = t.wallpaperZoom,
+                animating = animating,
+                processGen = gen,
+                seq = seq,
+            )
+            gl?.removeCallbacks(depthSettleCheck)
+            if (animating) {
+                gl?.postDelayed(depthSettleCheck, 5150L)
+            }
+        }
+
+        private fun syncDepthAnimatingState(force: Boolean) {
+            if (!isLockscreenEngine()) return
+            val t = activeTarget ?: return
+            if (t.family != VivoFlashSpec.FAMILY_LIQUID || !t.depthEnabled || t.depthSubjectPath.isEmpty()) return
+            val animating = scene?.isLiquidAnimating() == true
+            if (!force && lastDepthAnimating == animating) return
+            publishDepthState(t, animating)
         }
 
         private fun reloadConfigIfNeeded(force: Boolean) {
@@ -320,8 +723,36 @@ class VivoWallpaperService : WallpaperService() {
             val existing = scene
             if (!force && existing != null && cur != null && cur.sameScene(next)) {
                 runCatching {
+                    val touchMapDirty = next.family == VivoFlashSpec.FAMILY_LIQUID &&
+                        (!cur.sameCrop(next) || cur.wallpaperZoom != next.wallpaperZoom)
+                    val depthDirty = next.family == VivoFlashSpec.FAMILY_LIQUID &&
+                        (cur.depthSubjectPath != next.depthSubjectPath ||
+                            cur.depthEnabled != next.depthEnabled ||
+                            !cur.sameCrop(next) ||
+                            cur.wallpaperZoom != next.wallpaperZoom ||
+                            cur.area != next.area)
+                    val aodBrightDirty = kotlin.math.abs(cur.aodBrightness - next.aodBrightness) > 0.005f
                     existing.updateTuning(next)
                     activeTarget = next
+                    advanceGeneration(next.targetGen)
+                    if (isLockscreenEngine()) {
+                        if (touchMapDirty) {
+                            publishLockscreenSnapshots(existing, next)
+                        } else {
+                            if (aodBrightDirty) {
+                                VivoPresetStore.notifySystemUiAodConfig(
+                                    ctx = this@VivoWallpaperService,
+                                    active = true,
+                                    aodBrightness = next.aodBrightness,
+                                    processGen = currentGeneration(next.targetGen),
+                                    seq = sharedSnapshotSeq.incrementAndGet(),
+                                )
+                            }
+                            if (depthDirty) {
+                                publishDepthState(next, existing.isLiquidAnimating())
+                            }
+                        }
+                    }
                     dirty = true
                     if (visible) scheduleFrame()
                 }.onFailure {
@@ -341,14 +772,7 @@ class VivoWallpaperService : WallpaperService() {
             closeScene()
             runCatching {
                 val runtime = VivoEngineRuntime.prepare(this@VivoWallpaperService).get(20, TimeUnit.SECONDS)
-                val created = VivoFlashScene(
-                    this@VivoWallpaperService,
-                    runtime,
-                    next,
-                    screenW,
-                    screenH,
-                    currentMode,
-                ) {
+                val onInvalidate = Runnable {
                     gl?.post {
                         if (!destroyed && visible && surfaceReady) {
                             dirty = true
@@ -356,84 +780,149 @@ class VivoWallpaperService : WallpaperService() {
                         }
                     }
                 }
+                val created: VivoScene = if (next.family == VivoFlashSpec.FAMILY_LIQUID) {
+                    VivoLiquidScene(runtime, next, screenW, screenH, currentMode, onInvalidate)
+                } else {
+                    VivoFlashScene(this@VivoWallpaperService, runtime, next, screenW, screenH, currentMode, onInvalidate)
+                }
                 scene = created
+                sceneRef = created
                 activeTarget = next
                 created.setMusicYielded(musicCoverActive)
                 created.setVisible(visible)
+                if (isLockscreenEngine()) {
+                    publishLockscreenSnapshots(created, next)
+                }
                 dirty = true
-                if (visible) scheduleFrame()
+                if (visible && !(musicCoverActive && currentMode != 2)) scheduleFrame()
             }.onFailure {
-                Log.e(tag, "Failed to initialize VivoFlashScene", it)
+                Log.e(tag, "Failed to initialize Vivo scene family=${next.family}", it)
+                scene = null
+                sceneRef = null
+                activeTarget = null
+                cancelFrame()
+                if (isLockscreenEngine()) {
+                    publishDisabledSnapshots()
+                }
             }
         }
 
         private fun closeScene() {
             scene?.let { runCatching { it.close() } }
             scene = null
+            sceneRef = null
         }
 
-        private fun initEglIfNeeded() {
-            if (display != null && context != null && config != null) return
-            val d = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            check(d != null && d != EGL14.EGL_NO_DISPLAY) { "eglGetDisplay failed" }
-            val ver = IntArray(2)
-            check(EGL14.eglInitialize(d, ver, 0, ver, 1)) { "eglInitialize failed" }
-            val attrs = intArrayOf(
-                EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
-                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
-                EGL14.EGL_RED_SIZE, 8,
-                EGL14.EGL_GREEN_SIZE, 8,
-                EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_ALPHA_SIZE, 8,
-                EGL14.EGL_DEPTH_SIZE, 16,
-                EGL14.EGL_NONE,
-            )
-            val configs = arrayOfNulls<EGLConfig>(1)
-            val num = IntArray(1)
-            check(EGL14.eglChooseConfig(d, attrs, 0, configs, 0, 1, num, 0) && num[0] > 0) {
-                "eglChooseConfig failed"
+        private fun initEglIfNeeded(): Boolean {
+            if (display != null && context != null && config != null) return true
+            var d: EGLDisplay? = null
+            var initialized = false
+            var ctx: EGLContext? = null
+            try {
+                d = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+                if (d == null || d == EGL14.EGL_NO_DISPLAY) {
+                    Log.e(tag, "eglGetDisplay failed")
+                    return false
+                }
+                val ver = IntArray(2)
+                if (!EGL14.eglInitialize(d, ver, 0, ver, 1)) {
+                    Log.e(tag, "eglInitialize failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+                    return false
+                }
+                initialized = true
+                val attrs = intArrayOf(
+                    EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
+                    EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                    EGL14.EGL_RED_SIZE, 8,
+                    EGL14.EGL_GREEN_SIZE, 8,
+                    EGL14.EGL_BLUE_SIZE, 8,
+                    EGL14.EGL_ALPHA_SIZE, 8,
+                    EGL14.EGL_DEPTH_SIZE, 16,
+                    EGL14.EGL_NONE,
+                )
+                val configs = arrayOfNulls<EGLConfig>(1)
+                val num = IntArray(1)
+                if (!EGL14.eglChooseConfig(d, attrs, 0, configs, 0, 1, num, 0) || num[0] <= 0 || configs[0] == null) {
+                    Log.e(tag, "eglChooseConfig failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+                    EGL14.eglTerminate(d)
+                    return false
+                }
+                val cfg = configs[0]!!
+                ctx = EGL14.eglCreateContext(
+                    d,
+                    cfg,
+                    EGL14.EGL_NO_CONTEXT,
+                    intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE),
+                    0,
+                )
+                if (ctx == null || ctx == EGL14.EGL_NO_CONTEXT) {
+                    Log.e(tag, "eglCreateContext failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+                    EGL14.eglTerminate(d)
+                    return false
+                }
+                display = d
+                config = cfg
+                context = ctx
+                return true
+            } catch (t: Throwable) {
+                Log.e(tag, "EGL initialization error", t)
+                if (d != null && d != EGL14.EGL_NO_DISPLAY) {
+                    if (ctx != null && ctx != EGL14.EGL_NO_CONTEXT) {
+                        runCatching { EGL14.eglDestroyContext(d, ctx) }
+                    }
+                    if (initialized) {
+                        runCatching { EGL14.eglTerminate(d) }
+                    }
+                }
+                display = null
+                config = null
+                context = null
+                return false
             }
-            val cfg = configs[0]!!
-            val ctx = EGL14.eglCreateContext(
-                d,
-                cfg,
-                EGL14.EGL_NO_CONTEXT,
-                intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE),
-                0,
-            )
-            check(ctx != null && ctx != EGL14.EGL_NO_CONTEXT) { "eglCreateContext failed" }
-            display = d
-            config = cfg
-            context = ctx
         }
 
         private fun createWindowSurface(holder: SurfaceHolder) {
             destroyWindowSurface()
             val d = display ?: return
             val cfg = config ?: return
-            val c = context ?: return
-            val es = VivoColorSpace.window(d, cfg, holder.surface)
-            if (es != null && es != EGL14.EGL_NO_SURFACE) {
-                eglSurface = es
-                EGL14.eglMakeCurrent(d, es, es, c)
-            }
+            val surface = holder.surface
+            if (surface == null || !surface.isValid) return
+            val es = EGL14.eglCreateWindowSurface(
+                d,
+                cfg,
+                surface,
+                intArrayOf(EGL14.EGL_NONE),
+                0,
+            )
+            if (es == null || es == EGL14.EGL_NO_SURFACE) return
+            eglSurface = es
         }
 
         private fun destroyWindowSurface() {
-            val d = display ?: return
-            EGL14.eglMakeCurrent(d, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-            eglSurface?.let { EGL14.eglDestroySurface(d, it) }
+            val d = display
+            val es = eglSurface
+            if (d != null) {
+                EGL14.eglMakeCurrent(d, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                if (es != null && es != EGL14.EGL_NO_SURFACE) {
+                    EGL14.eglDestroySurface(d, es)
+                }
+            }
             eglSurface = null
         }
 
         private fun destroyEgl() {
             destroyWindowSurface()
             val d = display
-            context?.let { c -> if (d != null) EGL14.eglDestroyContext(d, c) }
-            if (d != null) EGL14.eglTerminate(d)
+            val c = context
+            if (d != null) {
+                if (c != null && c != EGL14.EGL_NO_CONTEXT) {
+                    EGL14.eglDestroyContext(d, c)
+                }
+                EGL14.eglTerminate(d)
+            }
+            display = null
             context = null
             config = null
-            display = null
         }
 
         private fun scheduleFrame() {
@@ -445,8 +934,8 @@ class VivoWallpaperService : WallpaperService() {
 
         private fun cancelFrame() {
             if (!framePosted) return
-            framePosted = false
             choreographer?.removeFrameCallback(frameCallback)
+            framePosted = false
         }
     }
 }

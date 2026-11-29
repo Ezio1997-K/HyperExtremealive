@@ -21,6 +21,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- 模块与 SystemUI 间 Vivo 壁纸控制广播签名级权限（阻止任意第三方伪造控制广播）。 -->
+    <permission
+        android:name="com.frederic22.hyperextreme.permission.VIVO_BRIDGE"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.frederic22.hyperextreme.permission.VIVO_BRIDGE" />
+
     <queries>
         <package android:name="com.miui.aod" />
         <package android:name="com.android.systemui" />

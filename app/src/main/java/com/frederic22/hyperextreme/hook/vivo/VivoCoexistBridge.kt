@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Build
 import com.frederic22.hyperextreme.hook.Coexist
 import com.frederic22.hyperextreme.hook.HookRuntime
 import com.frederic22.hyperextreme.vivo.VivoPresetStore
@@ -13,10 +14,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 独立于现有 3 条壁纸链的 Vivo 壁纸 SystemUI 轻量桥接：
- * 1. 订阅 [Coexist] 音乐锁屏状态翻转，向模块 `:vivo_wallpaper` 进程发送显式广播，
- *    让闪卡/液态壁纸在音乐锁屏期间自动暂停陀螺仪与渲染动画；
- * 2. 独立门控 `DozeServiceHost#setAodDimmingScrim(float)`：仅当 Vivo 壁纸激活且开启了
- *    自定义息屏亮度、且当前未处于音乐锁屏让路时置 `0f`，零改动现有 `InfinityAodScrim`。
+ * 1. 订阅 [Coexist] 音乐锁屏状态翻转，并响应 `:vivo_wallpaper` 启动时的初始状态查询，
+ *    通过受签名权限保护的前台广播双向同步音乐封面让路态；
+ * 2. 独立门控 `DozeServiceHost#setAodDimmingScrim(float)`：仅当锁屏承载 Engine 上报激活且开启了
+ *    自定义息屏亮度、且当前未处于音乐锁屏让路（含 `isCoverActiveRaw()` 首帧门控）时置 `0f`；
+ * 3. 对 `(processGen, snapshotSeq)` 做防倒退校验，并在注册 Receiver 后主动请求一次初始同步快照。
  */
 internal object VivoCoexistBridge {
 
@@ -26,8 +28,43 @@ internal object VivoCoexistBridge {
 
     private val installed = AtomicBoolean(false)
     private val receiverRegistered = AtomicBoolean(false)
+    private val stateLock = Any()
+
     @Volatile private var vivoAodActive = false
     @Volatile private var vivoAodBrightness = 0f
+    private var lastProcessGen = Long.MIN_VALUE
+    private var lastSnapshotSeq = Long.MIN_VALUE
+
+    private fun isTrustedModuleSender(rx: BroadcastReceiver): Boolean {
+        if (Build.VERSION.SDK_INT < 34) return true
+        val pkg = runCatching { rx.sentFromPackage }.getOrNull()
+        return pkg == MODULE_PACKAGE
+    }
+
+    private fun pushCoexistState() {
+        val ctx = HookRuntime.appContext() ?: return
+        val on = Coexist.musicCoverOn || Coexist.isCoverActiveRaw()
+        runCatching {
+            VivoPresetStore.sendBridgeBroadcast(
+                ctx,
+                Intent(VivoPresetStore.ACTION_VIVO_COEXIST)
+                    .setPackage(MODULE_PACKAGE)
+                    .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                    .putExtra(VivoPresetStore.EXTRA_MUSIC_COVER, on),
+            )
+        }
+    }
+
+    private fun requestInitialSync(ctx: Context) {
+        runCatching {
+            VivoPresetStore.sendBridgeBroadcast(
+                ctx,
+                Intent(VivoPresetStore.ACTION_VIVO_SYNC_REQUEST)
+                    .setPackage(MODULE_PACKAGE)
+                    .addFlags(Intent.FLAG_RECEIVER_FOREGROUND),
+            )
+        }
+    }
 
     private fun ensureReceiverRegistered() {
         if (receiverRegistered.get()) return
@@ -36,43 +73,61 @@ internal object VivoCoexistBridge {
         runCatching {
             val rx = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
-                    if (intent?.action != VivoPresetStore.ACTION_VIVO_AOD_CONFIG) return
-                    vivoAodActive = intent.getBooleanExtra(VivoPresetStore.EXTRA_VIVO_AOD_ACTIVE, false)
-                    vivoAodBrightness = intent.getFloatExtra(VivoPresetStore.EXTRA_VIVO_AOD_BRIGHTNESS, 0f)
+                    if (!isTrustedModuleSender(this)) return
+                    when (intent?.action) {
+                        VivoPresetStore.ACTION_VIVO_AOD_CONFIG -> {
+                            val gen = intent.getLongExtra(VivoPresetStore.EXTRA_PROCESS_GEN, 0L)
+                            val seq = intent.getLongExtra(VivoPresetStore.EXTRA_SNAPSHOT_SEQ, 0L)
+                            synchronized(stateLock) {
+                                if (gen < lastProcessGen || (gen == lastProcessGen && seq < lastSnapshotSeq)) {
+                                    return
+                                }
+                                lastProcessGen = gen
+                                lastSnapshotSeq = seq
+                                vivoAodActive = intent.getBooleanExtra(VivoPresetStore.EXTRA_VIVO_AOD_ACTIVE, false)
+                                vivoAodBrightness = intent.getFloatExtra(VivoPresetStore.EXTRA_VIVO_AOD_BRIGHTNESS, 0f)
+                            }
+                        }
+                        VivoPresetStore.ACTION_VIVO_COEXIST_QUERY -> {
+                            pushCoexistState()
+                        }
+                    }
                 }
+            }
+            val filter = IntentFilter().apply {
+                addAction(VivoPresetStore.ACTION_VIVO_AOD_CONFIG)
+                addAction(VivoPresetStore.ACTION_VIVO_COEXIST_QUERY)
             }
             ctx.registerReceiver(
                 rx,
-                IntentFilter(VivoPresetStore.ACTION_VIVO_AOD_CONFIG),
+                filter,
+                VivoPresetStore.PERM_VIVO_BRIDGE,
+                null,
                 Context.RECEIVER_EXPORTED,
             )
+            // 双方就绪后主动双向同步当前快照，避免 SystemUI 重启或音乐封面已开时新建 Engine 丢状态
+            pushCoexistState()
+            requestInitialSync(ctx)
         }.onFailure {
             receiverRegistered.set(false)
             HookRuntime.log("VIVO_COEXIST 注册配置广播失败：${it.message}")
         }
     }
 
+    fun onApplicationReady() {
+        ensureReceiverRegistered()
+    }
+
     fun install(module: XposedModule, loader: ClassLoader) {
         if (!installed.compareAndSet(false, true)) return
 
-        // 1. Coexist 音乐锁屏状态 → 显式广播同步至 `:vivo_wallpaper`
         Coexist.addListener {
             ensureReceiverRegistered()
-            val ctx = HookRuntime.appContext() ?: return@addListener
-            val on = Coexist.musicCoverOn || Coexist.isCoverActiveRaw()
-            runCatching {
-                ctx.sendBroadcast(
-                    Intent(VivoPresetStore.ACTION_VIVO_COEXIST)
-                        .setPackage(MODULE_PACKAGE)
-                        .putExtra(VivoPresetStore.EXTRA_MUSIC_COVER, on),
-                )
-            }
+            pushCoexistState()
         }
 
-        // 2. 接收模块侧同步的 Vivo 自定义息屏亮度配置（冷启动时 appContext 可能尚未就绪，后续钩子也会惰性补注）
         ensureReceiverRegistered()
 
-        // 3. 仅当 Vivo 开启自定义息屏亮度且非音乐让路时放开系统半透明 AOD 压暗遮罩
         runCatching {
             val cls = Class.forName(CLS_DOZE_HOST, false, loader)
             val methods = cls.declaredMethods.filter { m ->

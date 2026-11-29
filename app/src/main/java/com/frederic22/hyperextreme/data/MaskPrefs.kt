@@ -632,6 +632,42 @@ class MaskPrefs(context: Context) {
             .commit()
     }
 
+    // ───────────────────────────── 液态壁纸（独立 :vivo_wallpaper 进程）─────────────────────────────
+
+    /** 液态壁纸预设显示顺序（逗号分隔的预设 id）；应用 / 新建置顶后持久化。 */
+    val vivoLiquidPresetOrder: List<String>
+        get() = prefs.getString(KEY_VIVO_LIQUID_ORDER, "").orEmpty()
+            .split(',')
+            .filter { it.isNotEmpty() }
+
+    fun setVivoLiquidPresetOrder(ids: List<String>) {
+        prefs.edit()
+            .putString(KEY_VIVO_LIQUID_ORDER, ids.filter { it.isNotEmpty() }.joinToString(","))
+            .commit()
+    }
+
+    /** 液态壁纸自定义息屏亮度开关（默认关）。 */
+    val vivoLiquidAodBrightnessOn: Boolean
+        get() = prefs.getBoolean(KEY_VIVO_LIQUID_AOD_BRIGHTNESS_ON, false)
+
+    fun setVivoLiquidAodBrightnessOn(value: Boolean) {
+        prefs.edit().putBoolean(KEY_VIVO_LIQUID_AOD_BRIGHTNESS_ON, value).commit()
+    }
+
+    /** 液态壁纸息屏画面曝光倍率（0.25× ~ 5.00×，默认 1.50×）。 */
+    val vivoLiquidAodBrightness: Float
+        get() = prefs.getFloat(KEY_VIVO_LIQUID_AOD_BRIGHTNESS, INFINITY_AOD_BRIGHTNESS_DEFAULT)
+            .coerceIn(INFINITY_AOD_BRIGHTNESS_MIN, INFINITY_AOD_BRIGHTNESS_MAX)
+
+    fun setVivoLiquidAodBrightness(value: Float) {
+        prefs.edit()
+            .putFloat(
+                KEY_VIVO_LIQUID_AOD_BRIGHTNESS,
+                value.coerceIn(INFINITY_AOD_BRIGHTNESS_MIN, INFINITY_AOD_BRIGHTNESS_MAX),
+            )
+            .commit()
+    }
+
     /**
      * hook 现在是否还在保护这份注入。
      *
@@ -1330,6 +1366,11 @@ class MaskPrefs(context: Context) {
         const val KEY_VIVO_FLASH_ORDER = "vivo_flash_order"
         const val KEY_VIVO_FLASH_AOD_BRIGHTNESS_ON = "vivo_flash_aod_brightness_on"
         const val KEY_VIVO_FLASH_AOD_BRIGHTNESS = "vivo_flash_aod_brightness"
+
+        /** 液态壁纸（独立 :vivo_wallpaper 进程）：预设顺序与息屏亮度设置。 */
+        const val KEY_VIVO_LIQUID_ORDER = "vivo_liquid_order"
+        const val KEY_VIVO_LIQUID_AOD_BRIGHTNESS_ON = "vivo_liquid_aod_brightness_on"
+        const val KEY_VIVO_LIQUID_AOD_BRIGHTNESS = "vivo_liquid_aod_brightness"
 
         /**
          * **挂载模式**（2026-10-30）：空间壁纸怎么加载。

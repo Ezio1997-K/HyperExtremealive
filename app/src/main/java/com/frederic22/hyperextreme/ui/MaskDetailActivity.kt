@@ -296,6 +296,7 @@ internal fun MaskDetailScreen(page: DetailPage, onClose: () -> Unit) {
                     DetailPage.AliveDynamicWallpaper -> "Alive动态壁纸"
                     DetailPage.InfinityWallpaper -> "Infinity壁纸"
                     DetailPage.VivoFlashWallpaper -> "闪卡壁纸"
+                    DetailPage.VivoLiquidWallpaper -> "液态壁纸"
                     DetailPage.SystemUi -> "系统界面"
                     DetailPage.Licenses -> "第三方许可证"
                 },
@@ -374,6 +375,7 @@ internal fun MaskDetailScreen(page: DetailPage, onClose: () -> Unit) {
                     DetailPage.AliveDynamicWallpaper -> AliveDynamicWallpaperDetail(state)
                     DetailPage.InfinityWallpaper -> InfinityWallpaperDetail(state)
                     DetailPage.VivoFlashWallpaper -> VivoFlashWallpaperDetail(state)
+                    DetailPage.VivoLiquidWallpaper -> VivoLiquidWallpaperDetail(state)
                     DetailPage.SystemUi -> SystemUiDetail(state)
                     DetailPage.Licenses -> LicensesDetail()
                 }

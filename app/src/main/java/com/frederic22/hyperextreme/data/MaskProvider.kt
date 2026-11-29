@@ -128,6 +128,37 @@ class MaskProvider : ContentProvider() {
             if (!f.isFile) throw FileNotFoundException("文件不存在: $uri")
             return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
         }
+        // 「液态壁纸锁屏景深」前景主体 RGBA 图：`content://…/vivo_liquid/<presetId>/depth`。
+        // 严格白名单 + 调用方 UID 校验（仅放行模块自身与可信 SystemUI）。
+        if (uri.pathSegments.firstOrNull() == VIVO_LIQUID_SEGMENT) {
+            if (!isTrustedVivoDepthCaller(appContext)) {
+                throw SecurityException("无权访问液态壁纸景深主体: $uri")
+            }
+            val presetId = uri.pathSegments.getOrNull(1).orEmpty()
+            val slot = uri.pathSegments.getOrNull(2).orEmpty()
+            if (!presetId.matches(VIVO_LIQUID_ID_RE) || slot != "depth") {
+                throw FileNotFoundException("非法的液态景深路径: $uri")
+            }
+            val dir = java.io.File(java.io.File(appContext.filesDir, "vivo_liquid/presets"), presetId)
+            val meta = java.io.File(dir, "meta.json")
+            if (!meta.isFile) throw FileNotFoundException("液态预设 meta 不存在: $uri")
+            val metaJson = runCatching { org.json.JSONObject(meta.readText()) }.getOrNull()
+            val name = metaJson?.optString("depthSubjectFile").orEmpty()
+            val enabled = if (metaJson != null && metaJson.has("depthEnabled")) {
+                metaJson.optBoolean("depthEnabled", false)
+            } else {
+                name.isNotEmpty()
+            }
+            if (!enabled) {
+                throw FileNotFoundException("液态锁屏景深已关闭: $uri")
+            }
+            if (!name.matches(VIVO_LIQUID_DEPTH_FILE_RE)) {
+                throw FileNotFoundException("非法的液态景深主体文件名: $uri")
+            }
+            val f = java.io.File(dir, name)
+            if (!f.isFile) throw FileNotFoundException("液态景深主体文件不存在: $uri")
+            return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
+        }
         // 「视差壁纸效果」的背景图 —— SystemUI 侧（hook/ParallaxBg）显示时从这儿读流。
         if (uri.pathSegments.lastOrNull() == PARALLAX_SEGMENT) {
             val bg = MaskStore.parallaxFile(appContext)
@@ -556,6 +587,22 @@ class MaskProvider : ContentProvider() {
         selectionArgs: Array<out String>?,
     ): Int = throw UnsupportedOperationException("read-only provider")
 
+    private fun isTrustedVivoDepthCaller(appContext: Context): Boolean {
+        val uid = android.os.Binder.getCallingUid()
+        if (uid == android.os.Process.myUid() ||
+            uid == android.os.Process.SYSTEM_UID ||
+            uid == android.os.Process.ROOT_UID
+        ) {
+            return true
+        }
+        val callerPkg = runCatching { callingPackage }.getOrNull()
+        if (callerPkg == appContext.packageName || callerPkg == "com.android.systemui") {
+            return true
+        }
+        val pkgs = runCatching { appContext.packageManager.getPackagesForUid(uid) }.getOrNull()
+        return pkgs?.any { it == appContext.packageName || it == "com.android.systemui" } == true
+    }
+
     private fun roleOf(uri: Uri): MaskRole? {
         val segments = uri.pathSegments
         val id = segments.lastOrNull() ?: return null
@@ -720,6 +767,11 @@ class MaskProvider : ContentProvider() {
 
         /** 「Alive 壁纸」：`alive/<卡id>/photo`（2026-11-07）。 */
         const val ALIVE_SEGMENT = "alive"
+
+        /** 「液态壁纸锁屏景深」：`vivo_liquid/<presetId>/depth`。 */
+        const val VIVO_LIQUID_SEGMENT = "vivo_liquid"
+        private val VIVO_LIQUID_ID_RE = Regex("^[A-Za-z0-9_-]{1,64}$")
+        private val VIVO_LIQUID_DEPTH_FILE_RE = Regex("^depth_subject_[0-9]+\\.png$")
         private val RASTER_ID_RE = Regex("^[0-9]{6,20}$")
         /**
          * 光栅序号白名单：**1~2 位数字**（0~99）。

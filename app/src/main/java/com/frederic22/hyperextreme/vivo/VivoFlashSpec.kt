@@ -4,9 +4,9 @@ import android.content.Context
 import java.io.File
 
 /**
- * Vivo 闪卡壁纸（Stage 2A）元数据与资源规范。
+ * Vivo 闪卡壁纸（Stage 2A + 2B 共享蒙版）元数据与资源规范。
  *
- * 复用旧仓库隔离运行时 `vivo/runtime/` 资产与 5 款官方闪卡光效、15 种光斑图案。
+ * 复用隔离运行时 `vivo/runtime/` 资产与 5 款官方闪卡光效、15 种光斑图案。
  */
 object VivoFlashSpec {
 
@@ -109,9 +109,14 @@ object VivoFlashSpec {
 data class VivoFlashPreset(
     val id: String,
     val style: Int = 1,
+    val area: Int = VivoLiquidSpec.AREA_FULL,
     val pattern: String = VivoFlashSpec.DEFAULT_PATTERN,
     /** 预设目录内的自选照片文件名；为 null 时使用官方内置闪卡壁纸。 */
     val photoFile: String? = null,
+    /** 预设目录内的主体蒙版文件名（`AicrVision` 生成或手动修整）。 */
+    val subjectFile: String? = null,
+    /** 预设目录内的涂抹选区蒙版文件名。 */
+    val paintFile: String? = null,
     val cropX: Float = 0.5f,
     val cropY: Float = 0.5f,
     val cropZoom: Float = 1f,
@@ -129,25 +134,43 @@ data class VivoServiceTarget(
     val family: Int = VivoFlashSpec.FAMILY_FLASH,
     val presetId: String = VivoFlashSpec.DEFAULT_PRESET_ID,
     val style: Int = 1,
+    val area: Int = VivoLiquidSpec.AREA_FULL,
+    val refraction: Int = 1,
     val pattern: String = VivoFlashSpec.DEFAULT_PATTERN,
-    /** 绝对路径；为空串时由引擎加载内置官方闪卡壁纸。 */
+    /** 绝对路径；为空串时由引擎加载内置官方壁纸。 */
     val photoPath: String = "",
+    /** 主体蒙版绝对路径；为空串且使用内置壁纸时加载官方内置主体蒙版。 */
+    val subjectPath: String = "",
+    /** 涂抹蒙版绝对路径；为空串且闪卡使用内置壁纸时加载官方内置涂抹蒙版。 */
+    val paintPath: String = "",
+    /** 液态壁纸锁屏景深前景主体 RGBA 绝对路径；为空串时未生成锁屏景深。 */
+    val depthSubjectPath: String = "",
+    /** 液态壁纸是否启用锁屏景深显示（须与非空 `depthSubjectPath` 同时成立）。 */
+    val depthEnabled: Boolean = false,
     val cropX: Float = 0.5f,
     val cropY: Float = 0.5f,
     val cropZoom: Float = 1f,
     val sensitivity: Int = 0,
+    val liquidAutoMotion: Boolean = false,
     val wallpaperZoom: Boolean = true,
     val aodAnimation: Boolean = true,
     /** `0f` = 跟随系统原生息屏亮度；`> 0f` = 自定义息屏曝光倍率（0.25..5.0）。 */
     val aodBrightness: Float = 0f,
     val stamp: Long = 0L,
+    /** 目标配置代际号（用于亮度更新等局部改写校验，避免覆写已切换的新目标）。 */
+    val targetGen: Long = 0L,
 ) {
     fun sameScene(other: VivoServiceTarget?): Boolean {
         if (other == null) return false
         return family == other.family &&
             style == other.style &&
+            area == other.area &&
+            refraction == other.refraction &&
             pattern == other.pattern &&
-            photoPath == other.photoPath
+            photoPath == other.photoPath &&
+            subjectPath == other.subjectPath &&
+            paintPath == other.paintPath &&
+            liquidAutoMotion == other.liquidAutoMotion
     }
 
     fun sameCrop(other: VivoServiceTarget?): Boolean {
@@ -156,4 +179,7 @@ data class VivoServiceTarget(
             kotlin.math.abs(cropY - other.cropY) < 0.0005f &&
             kotlin.math.abs(cropZoom - other.cropZoom) < 0.0005f
     }
+
+    fun sceneKey(): String =
+        "$family:$presetId:$style:$area:$refraction:$photoPath:$subjectPath:$paintPath:$depthSubjectPath:$depthEnabled:$cropX:$cropY:$cropZoom:$wallpaperZoom:$stamp:$targetGen"
 }

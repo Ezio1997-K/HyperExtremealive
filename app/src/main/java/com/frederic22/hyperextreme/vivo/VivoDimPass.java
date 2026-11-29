@@ -101,17 +101,18 @@ final class VivoDimPass implements AutoCloseable {
                 GLES30.glUniform4f(uColor, 0f, 0f, 0f, 1f - clamped);
                 GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3);
             } else {
-                // 提亮：通过 DST_COLOR + ONE 叠加将当前缓冲按 clamped 线性放大
+                // 提亮：GL_DST_COLOR + GL_ONE 每次绘制使 D -> D * (1 + s)，按乘法拆分使乘积精确等于 clamped
                 GLES30.glBlendFuncSeparate(
                     GLES30.GL_DST_COLOR, GLES30.GL_ONE,
                     GLES30.GL_ZERO, GLES30.GL_ONE
                 );
-                float rem = clamped - 1f;
-                while (rem > 0.001f) {
-                    float step = Math.min(rem, 1f);
+                float remaining = clamped;
+                while (remaining > 1.001f) {
+                    float mul = Math.min(remaining, 2f);
+                    float step = mul - 1f;
                     GLES30.glUniform4f(uColor, step, step, step, 0f);
                     GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3);
-                    rem -= step;
+                    remaining /= mul;
                 }
             }
         } finally {

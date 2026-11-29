@@ -225,7 +225,7 @@ internal object HomeCover {
                     InfinityStyleSpec.coverFile(ctx, v)
                 }
 
-                WallpaperChain.VIVO_FLASH -> VivoPresetStore.activeCoverFile(ctx)
+                WallpaperChain.VIVO_FLASH, WallpaperChain.VIVO_LIQUID -> VivoPresetStore.activeCoverFile(ctx)
             }
         }.getOrNull()
     }

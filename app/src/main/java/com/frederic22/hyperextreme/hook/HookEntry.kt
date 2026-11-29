@@ -206,6 +206,10 @@ class HookEntry : XposedModule() {
                                 chain.getArg(0) as? android.app.Application,
                             )
                         }
+                        runCatching { com.frederic22.hyperextreme.hook.vivo.VivoCoexistBridge.onApplicationReady() }
+                        runCatching { com.frederic22.hyperextreme.hook.vivo.LiquidKeyguardBridge.onApplicationReady() }
+                        runCatching { com.frederic22.hyperextreme.hook.vivo.LiquidHomeSleepGuard.onApplicationReady() }
+                        runCatching { com.frederic22.hyperextreme.hook.vivo.VivoLiquidDepthOverlay.onApplicationReady() }
                         return r
                     }
                 },
@@ -228,6 +232,9 @@ class HookEntry : XposedModule() {
             Coexist.bindModule(this)
             Coexist.start()
             com.frederic22.hyperextreme.hook.vivo.VivoCoexistBridge.install(this, loader)
+            com.frederic22.hyperextreme.hook.vivo.LiquidKeyguardBridge.install(this, loader)
+            com.frederic22.hyperextreme.hook.vivo.LiquidHomeSleepGuard.install(this, loader)
+            com.frederic22.hyperextreme.hook.vivo.VivoLiquidDepthOverlay.install(this, loader)
         }
         // ① 认 classloader：MC 的 ProbeReceiver 自己已被 R8 混淆，所以不看名字，
         //    只拿注册时那个实例的 classLoader 去加载 `com.os4.musiccover.Main`，成功即认到人。
