@@ -2,6 +2,7 @@ package com.frederic22.hyperextreme.vivo
 
 import android.content.Context
 import java.io.File
+import java.util.zip.ZipInputStream
 
 /**
  * Vivo 闪卡壁纸（Stage 2A + 2B 共享蒙版）元数据与资源规范。
@@ -31,11 +32,11 @@ object VivoFlashSpec {
     )
 
     val styles: List<StyleInfo> = listOf(
-        StyleInfo(1, "虹彩流光", "vivo/preview/flash-styles/1.png"),
-        StyleInfo(2, "夜空星点", "vivo/preview/flash-styles/2.png"),
-        StyleInfo(3, "斑斓光斑", "vivo/preview/flash-styles/3.png"),
-        StyleInfo(4, "镭射光带", "vivo/preview/flash-styles/4.png"),
-        StyleInfo(5, "放射光束", "vivo/preview/flash-styles/5.png"),
+        StyleInfo(1, "虹彩流光", "vivo/preview/flash-styles/1.webp"),
+        StyleInfo(2, "夜空星点", "vivo/preview/flash-styles/2.webp"),
+        StyleInfo(3, "斑斓光斑", "vivo/preview/flash-styles/3.webp"),
+        StyleInfo(4, "镭射光带", "vivo/preview/flash-styles/4.webp"),
+        StyleInfo(5, "放射光束", "vivo/preview/flash-styles/5.webp"),
     )
 
     val patterns: List<PatternInfo> = listOf(
@@ -69,21 +70,55 @@ object VivoFlashSpec {
         return if (v == 0) "0 · 原版" else if (v > 0) "+$v" else "$v"
     }
 
-    /** 将内置默认闪卡封面 `vivo/preview/flash.jpg` 解包到缓存文件，供卡片轮播与主页背景同步使用。 */
-    fun defaultCoverFile(ctx: Context): File? = extractPreviewAsset(
+    /** 从 `vivo/runtime/textures.zip` 解出内置默认闪卡封面（与引擎共用一份原图，零重复体积）。 */
+    fun defaultCoverFile(ctx: Context): File? = extractTextureZipEntry(
         ctx = ctx,
-        assetPath = "vivo/preview/flash.jpg",
+        zipEntry = "assets/vivo/default/flash.jpg",
         cacheName = "flash_default.jpg",
     )
 
-    /** 将指定样式示意预览图 `vivo/preview/flash-styles/<id>.png` 解包到缓存文件。 */
+    /** 将指定样式示意预览图 `vivo/preview/flash-styles/<id>.webp` 解包到缓存文件。 */
     fun stylePreviewFile(ctx: Context, style: Int): File? {
         val s = normalizeStyle(style)
         return extractPreviewAsset(
             ctx = ctx,
-            assetPath = "vivo/preview/flash-styles/$s.png",
-            cacheName = "flash_style_$s.png",
+            assetPath = "vivo/preview/flash-styles/$s.webp",
+            cacheName = "flash_style_$s.webp",
         )
+    }
+
+    internal fun extractTextureZipEntry(ctx: Context, zipEntry: String, cacheName: String): File? {
+        val dir = File(ctx.applicationContext.cacheDir, "vivo_preview")
+        val target = File(dir, cacheName)
+        if (target.isFile && target.length() > 0L) return target
+        return runCatching {
+            dir.mkdirs()
+            val tmp = File(dir, "$cacheName.tmp")
+            var extracted = false
+            ctx.applicationContext.assets.open("vivo/runtime/textures.zip").use { raw ->
+                ZipInputStream(raw).use { zin ->
+                    var entry = zin.nextEntry
+                    while (entry != null) {
+                        if (entry.name == zipEntry) {
+                            tmp.outputStream().use { out -> zin.copyTo(out) }
+                            extracted = true
+                            break
+                        }
+                        zin.closeEntry()
+                        entry = zin.nextEntry
+                    }
+                }
+            }
+            if (!extracted) {
+                tmp.delete()
+                return@runCatching null
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            target.takeIf { it.isFile && it.length() > 0L }
+        }.getOrNull()
     }
 
     private fun extractPreviewAsset(ctx: Context, assetPath: String, cacheName: String): File? {

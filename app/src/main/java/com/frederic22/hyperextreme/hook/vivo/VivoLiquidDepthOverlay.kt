@@ -18,6 +18,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.view.View
 import android.view.ViewGroup
+import com.frederic22.hyperextreme.BuildConfig
 import com.frederic22.hyperextreme.data.MaskProvider
 import com.frederic22.hyperextreme.hook.Coexist
 import com.frederic22.hyperextreme.hook.HookRuntime
@@ -45,7 +46,7 @@ import kotlin.math.roundToInt
  */
 internal object VivoLiquidDepthOverlay {
 
-    private const val MODULE_PACKAGE = "com.frederic22.hyperextreme"
+    private const val MODULE_PACKAGE = BuildConfig.APPLICATION_ID
     private const val CLS_PANEL = "com.android.keyguard.panel.KeyguardPanelViewController"
     private const val METHOD_UPDATE = "updateKeyguardElementsVisibility"
     private const val FIELD_FOREGROUND = "keyguardForegroundLayer"

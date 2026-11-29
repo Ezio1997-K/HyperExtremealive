@@ -6,6 +6,7 @@ import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
 import android.os.IBinder
+import com.frederic22.hyperextreme.BuildConfig
 import com.frederic22.hyperextreme.data.ActivationState
 
 /**
@@ -55,7 +56,7 @@ class XposedProvider : ContentProvider() {
     companion object {
         const val METHOD_SEND_BINDER = "SendBinder"
         const val KEY_BINDER = "binder"
-        const val AUTHORITY = "com.frederic22.hyperextreme.XposedService"
+        const val AUTHORITY = BuildConfig.APPLICATION_ID + ".XposedService"
 
         @Volatile
         private var frameworkBinder: IBinder? = null

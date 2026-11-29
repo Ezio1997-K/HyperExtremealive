@@ -67,24 +67,12 @@ object VivoLiquidSpec {
     fun refractionLabel(gear: Int): String =
         refractionLabels[(normalizeRefraction(gear) - 1)]
 
-    /** 将内置默认液态封面 `vivo/preview/liquid.jpg` 解包到缓存文件，供卡片轮播与主页背景同步使用。 */
-    fun defaultCoverFile(ctx: Context): File? {
-        val dir = File(ctx.applicationContext.cacheDir, "vivo_preview")
-        val target = File(dir, "liquid_default.jpg")
-        if (target.isFile && target.length() > 0L) return target
-        return runCatching {
-            dir.mkdirs()
-            val tmp = File(dir, "liquid_default.jpg.tmp")
-            ctx.applicationContext.assets.open("vivo/preview/liquid.jpg").use { input ->
-                tmp.outputStream().use { out -> input.copyTo(out) }
-            }
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-            }
-            target.takeIf { it.isFile && it.length() > 0L }
-        }.getOrNull()
-    }
+    /** 从 `vivo/runtime/textures.zip` 解出内置默认液态封面（与引擎共用一份原图，零重复体积）。 */
+    fun defaultCoverFile(ctx: Context): File? = VivoFlashSpec.extractTextureZipEntry(
+        ctx = ctx,
+        zipEntry = "assets/vivo/default/liquid.jpg",
+        cacheName = "liquid_default.jpg",
+    )
 
     /**
      * 从已有 `assets/vivo/runtime/textures.zip` 解出 4 款液态样式官方缩略图（零额外包体积增量），

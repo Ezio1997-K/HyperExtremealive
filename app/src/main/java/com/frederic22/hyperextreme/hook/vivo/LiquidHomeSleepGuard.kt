@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
 import android.os.SystemClock
+import com.frederic22.hyperextreme.BuildConfig
 import com.frederic22.hyperextreme.hook.HookRuntime
 import com.frederic22.hyperextreme.hook.KeyguardContentGate
 import com.frederic22.hyperextreme.vivo.VivoPresetStore
@@ -25,7 +26,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 internal object LiquidHomeSleepGuard {
 
-    private const val MODULE_PACKAGE = "com.frederic22.hyperextreme"
+    private const val MODULE_PACKAGE = BuildConfig.APPLICATION_ID
     private const val ACTION_TRIGGER_TOGGLE = "com.miui.app.ExtraStatusBarManager.action_TRIGGER_TOGGLE"
     private const val EXTRA_TOGGLE_ID = "com.miui.app.ExtraStatusBarManager.extra_TOGGLE_ID"
     private const val TOGGLE_LOCK = 10

@@ -24,6 +24,7 @@ import android.os.SystemClock
 import android.view.Choreographer
 import android.view.Display
 import android.view.Surface
+import com.frederic22.hyperextreme.BuildConfig
 import com.frederic22.hyperextreme.data.InfinityFlag
 import com.frederic22.hyperextreme.data.InfinityStyleSpec
 import com.frederic22.hyperextreme.hook.Coexist
@@ -48,7 +49,7 @@ import com.frederic22.hyperextreme.hook.SpatialForegroundHider
 internal object InfinityRenderer {
 
     private const val TAG = "INFINITY"
-    private const val MODULE_PACKAGE = "com.frederic22.hyperextreme"
+    private const val MODULE_PACKAGE = BuildConfig.APPLICATION_ID
     private const val INPUT_POLL_MS = 33L
     private const val REMOUNT_DEBOUNCE_MS = 500L
     private const val MOUNT_RETRY_DELAY_MS = 250L

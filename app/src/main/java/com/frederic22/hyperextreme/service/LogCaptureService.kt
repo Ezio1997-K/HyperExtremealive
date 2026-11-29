@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import com.frederic22.hyperextreme.BuildConfig
 import com.frederic22.hyperextreme.MainActivity
 import com.frederic22.hyperextreme.R
 import com.frederic22.hyperextreme.data.LogCaptureManager
@@ -112,10 +113,10 @@ class LogCaptureService : Service() {
     companion object {
         private const val CHANNEL_ID = "hyperextreme_log_capture"
         private const val NOTIFICATION_ID = 41001
-        private const val ACTION_START = "com.frederic22.hyperextreme.action.LOG_CAPTURE_START"
-        private const val ACTION_STOP_SELF = "com.frederic22.hyperextreme.action.LOG_CAPTURE_STOP_SELF"
+        private const val ACTION_START = BuildConfig.APPLICATION_ID + ".action.LOG_CAPTURE_START"
+        private const val ACTION_STOP_SELF = BuildConfig.APPLICATION_ID + ".action.LOG_CAPTURE_STOP_SELF"
         private const val ACTION_STOP_AND_EXPORT =
-            "com.frederic22.hyperextreme.action.LOG_CAPTURE_STOP_AND_EXPORT"
+            BuildConfig.APPLICATION_ID + ".action.LOG_CAPTURE_STOP_AND_EXPORT"
 
         fun start(ctx: Context) {
             runCatching {

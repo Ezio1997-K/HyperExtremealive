@@ -89,6 +89,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -100,6 +101,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.frederic22.hyperextreme.R
+import com.frederic22.hyperextreme.data.UpdateChecker
 import com.frederic22.hyperextreme.data.AodPackageName
 import com.frederic22.hyperextreme.data.MaskRole
 import com.frederic22.hyperextreme.data.HomeBg
@@ -385,7 +387,7 @@ internal fun HomeTab(
                 onGoFunction = onGoFunction,
                 cardModifier = cardBlur,
             )
-            // 捐赠卡（2026-10-29）：整行可点 → 爱发电主页。**固定最后一张**（2026-11-24）。
+            // 捐赠卡（2026-10-29）：整行可点 → 分支维护者酷安主页。**固定最后一张**（2026-11-24）。
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -397,7 +399,7 @@ internal fun HomeTab(
                 insideMargin = PaddingValues(0.dp),
             ) {
                 LinkRow(title = "通过捐赠支持开发者", summary = null) {
-                    openUrl(context, DonateUrl)
+                    openUrl(context, MaintainerCoolapkUrl)
                 }
             }
         }
@@ -1663,15 +1665,9 @@ private val ForceToneOptionsShortcut =
 
 // ------------------------------------------------------------------ 关于
 
-// 开发者主页链接（酷安）2026-10-31 随「选择平台」弹窗搬去 `PlatformDialog.kt`
-//（见那里的 `DeveloperCoolapkUrl`）—— 开发者卡现在先弹窗、由弹窗分发到 Github / B 站 / 酷安。
-
-/** 捐赠入口 —— 主页那张「通过捐赠支持开发者」卡点一下打开这个链接（2026-10-29）。 */
-private const val DonateUrl = "https://afdian.com/a/Frederic22"
-
 /** 本项目自己的协议全文（AGPL-3.0）—— 关于页那张「本项目使用AGPL-3.0许可协议」卡跳这里（2026-11-24）。 */
 private const val ProjectLicenseUrl =
-    "https://github.com/22Frederic/HyperExtreme/blob/main/LICENSE"
+    UpdateChecker.REPOSITORY_URL + "/blob/main/LICENSE"
 
 /** 一条开源许可：[author] 与 [license] 会拼成"开发者 | 协议"，显示在名字下面。 */
 private data class OpenSourceEntry(
@@ -1761,12 +1757,30 @@ private val OpenSourceLicenses = listOf(
 @Composable
 internal fun LicensesDetail() {
     val context = LocalContext.current
+    val haptic = rememberClickHaptic()
+    var selectedContributor by remember { mutableStateOf<AboutContributor?>(null) }
+    var showContributorLinks by remember { mutableStateOf(false) }
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberPageScroll())
             .padding(top = LocalTopBarHeight.current, bottom = 32.dp),
     ) {
+        OpenSourceContributors.forEach { contributor ->
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp)
+                    .padding(top = 12.dp),
+                insideMargin = PaddingValues(0.dp),
+            ) {
+                ContributorRow(contributor) {
+                    haptic()
+                    selectedContributor = contributor
+                    showContributorLinks = true
+                }
+            }
+        }
         OpenSourceLicenses.forEach { entry ->
             Card(
                 modifier = Modifier
@@ -1784,6 +1798,14 @@ internal fun LicensesDetail() {
             }
         }
     }
+    // 「选择平台」弹窗：**常驻组合树、用 show 控制**（避免退出动画被中断）。
+    PlatformDialog(
+        show = showContributorLinks,
+        title = selectedContributor?.name.orEmpty(),
+        entries = selectedContributor?.platforms.orEmpty(),
+        onDismissRequest = { showContributorLinks = false },
+        onPick = { openUrl(context, it) },
+    )
 }
 
 /**
@@ -1984,13 +2006,11 @@ internal fun AboutTab(
                 .padding(horizontal = 24.dp)
                 .onSizeChanged { logoHeightPx = it.height },
         ) {
-            Image(
-                painter = painterResource(R.drawable.hyperextreme_logo),
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
+            Text(
+                text = stringResource(R.string.app_name),
+                fontSize = 28.sp,
+                fontWeight = FontWeight.Bold,
                 modifier = Modifier
-                    .fillMaxWidth(0.75f)
-                    .aspectRatio(1198f / 172f)
                     .graphicsLayer {
                         // demo：大标题 0.20 → 0.35 淡出 + 缩到 95%
                         val k = ((progress() - 0.20f) / 0.15f).coerceIn(0f, 1f)
@@ -2036,31 +2056,15 @@ internal fun AboutTab(
                 colors = CardDefaults.defaultColors(Color.Transparent, Color.Transparent),
                 insideMargin = PaddingValues(0.dp),
             ) {
-                BasicComponent(
-                    title = "Frederic22",
-                    summary = "相逢的人会再相逢。",
-                    startAction = {
-                        Image(
-                            painter = painterResource(R.drawable.profile_photo),
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .padding(end = 6.dp)
-                                .size(48.dp)
-                                .clip(RoundedCornerShape(14.dp)),
-                        )
-                    },
-                    endActions = { LinkArrow() },
-                    onClick = {
-                        haptic()
-                        showPlatform = true
-                    },
-                )
+                ContributorRow(BranchMaintainer) {
+                    haptic()
+                    showPlatform = true
+                }
             }
 
             // 更新卡（2026-11-25 从设置页搬来，用户定「更新本来一般就在关于页」；**没有小标题**）。
             // 套关于页的磨砂（`cardBlurModifier`），与上面开发者卡、下面设备信息卡一致。
-            // 数据源只有 Gitee 一个 GET（GitHub 只在 Gitee 失败时兜底），夸克网盘**只作跳转目标**。
+            // 更新检查与发布页均指向分支仓库。
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2157,8 +2161,31 @@ internal fun AboutTab(
     // 「选择平台」弹窗：**常驻组合树、用 show 控制**（条件包裹会让 miuix 的退出动画播不出来）。
     PlatformDialog(
         show = showPlatform,
+        title = BranchMaintainer.name,
+        entries = BranchMaintainer.platforms,
         onDismissRequest = { showPlatform = false },
         onPick = { openUrl(context, it) },
+    )
+}
+
+@Composable
+private fun ContributorRow(contributor: AboutContributor, onClick: () -> Unit) {
+    BasicComponent(
+        title = contributor.name,
+        summary = "${contributor.project} · ${contributor.role}",
+        startAction = {
+            Image(
+                painter = painterResource(contributor.avatar),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .padding(end = 6.dp)
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(14.dp)),
+            )
+        },
+        endActions = { LinkArrow() },
+        onClick = onClick,
     )
 }
 

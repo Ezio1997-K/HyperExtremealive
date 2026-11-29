@@ -24,7 +24,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  */
 internal const val DeveloperCoolapkUrl = "https://www.coolapk.com/u/3268364"
 
-/** 项目仓库（README / Issue 都在这儿）。 */
+/** 上游原作仓库。 */
 internal const val DeveloperGithubUrl = "https://github.com/22Frederic/HyperExtreme"
 
 /** B 站主页。 */
@@ -51,7 +51,7 @@ private val PlatformEntries = listOf(
  * 先 `onDismissRequest` 再 `dismissState.invoke()`，让退出动画正常播。
  *
  * 2026-11-16：[title] / [entries] 提成参数（**都有默认值**，现有调用一个字不用改）——
- * 「发现新版本 → 确认」也用它，条目换成 [ReleaseEntries]（夸克网盘 / 百度网盘 / GitHub Release）。
+ * 「发现新版本 → 确认」也用它，条目换成 [ReleaseEntries]。
  */
 @Composable
 internal fun PlatformDialog(

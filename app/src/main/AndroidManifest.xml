@@ -13,8 +13,7 @@
     <!-- 「视差效果覆盖桌面」第二步：把「背景 + 主体」合成图设为系统桌面壁纸（2026-10-21）。
          SET_WALLPAPER 是 normal 权限，安装即授予，不会弹授权框。 -->
     <uses-permission android:name="android.permission.SET_WALLPAPER" />
-    <!-- 检查更新（2026-11-16）：只用于 GET 一次 Gitee 的 UPDATE.json（GitHub 仅兜底）。
-         **不上传任何信息、不请求任何第三方统计**。normal 权限，安装即授予。 -->
+    <!-- 检查分支的 GitHub Releases。 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 手动抓日志前台服务与通知提示（仅用户主动开始录制时使用）。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -23,9 +22,9 @@
 
     <!-- 模块与 SystemUI 间 Vivo 壁纸控制广播签名级权限（阻止任意第三方伪造控制广播）。 -->
     <permission
-        android:name="com.frederic22.hyperextreme.permission.VIVO_BRIDGE"
+        android:name="${applicationId}.permission.VIVO_BRIDGE"
         android:protectionLevel="signature" />
-    <uses-permission android:name="com.frederic22.hyperextreme.permission.VIVO_BRIDGE" />
+    <uses-permission android:name="${applicationId}.permission.VIVO_BRIDGE" />
 
     <queries>
         <package android:name="com.miui.aod" />
@@ -57,6 +56,7 @@
         android:enableOnBackInvokedCallback="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:description="@string/module_description"
         android:largeHeap="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.MaskSwap">
@@ -71,7 +71,7 @@
         -->
         <provider
             android:name=".aicr.AicrFileProvider"
-            android:authorities="com.frederic22.hyperextreme.aicr"
+            android:authorities="${applicationId}.aicr"
             android:exported="false"
             android:grantUriPermissions="true" />
 
@@ -164,7 +164,7 @@
         -->
         <provider
             android:name=".data.MaskProvider"
-            android:authorities="com.frederic22.hyperextreme.provider"
+            android:authorities="${applicationId}.provider"
             android:exported="true"
             android:grantUriPermissions="true" />
 
@@ -174,7 +174,7 @@
         -->
         <provider
             android:name="io.github.libxposed.service.XposedProvider"
-            android:authorities="com.frederic22.hyperextreme.XposedService"
+            android:authorities="${applicationId}.XposedService"
             android:exported="true" />
 
         <!--

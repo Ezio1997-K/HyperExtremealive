@@ -7,12 +7,13 @@ import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import com.frederic22.hyperextreme.BuildConfig
 import java.io.FileNotFoundException
 
 /**
  * 把替换图和配置以 ContentProvider 的形式暴露给被 hook 的进程。
  *
- * com.miui.aod 与模块 app 不是同一个 uid，`/data/data/com.frederic22.hyperextreme/files` 它读不到，
+ * com.miui.aod 与模块 app 不是同一个 uid，`模块的私有 filesDir` 它读不到，
  * 所以 hook 侧一律走 `ContentResolver.openInputStream` / `openFileDescriptor`。
  */
 class MaskProvider : ContentProvider() {
@@ -610,7 +611,7 @@ class MaskProvider : ContentProvider() {
     }
 
     companion object {
-        const val AUTHORITY = "com.frederic22.hyperextreme.provider"
+        const val AUTHORITY = BuildConfig.APPLICATION_ID + ".provider"
         const val METHOD_CONFIG = "config"
         /** 只读「解除景深遮挡限制」开关（零副作用，见 [call]）。 */
         const val METHOD_DEPTH = "depth"

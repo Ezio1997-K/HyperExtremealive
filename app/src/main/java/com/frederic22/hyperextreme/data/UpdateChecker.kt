@@ -2,71 +2,36 @@ package com.frederic22.hyperextreme.data
 
 import android.content.Context
 import android.util.Log
+import com.frederic22.hyperextreme.BuildConfig
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * 检查更新（2026-11-16）。
- *
- * ## 数据源（用户 2026-11-16 定）
- *
- * | 优先级 | 源 | 请求 | 给什么 |
- * |---|---|---|---|
- * | 主 | **Gitee `config.json`** | 1 个 GET | `versionCode` / `versionName` |
- * | 兜底 | **GitHub `releases/latest`** | 1 个 GET（只读 302 的 `Location`） | tag 里的 `(code)` |
- *
- * **夸克网盘只做跳转目标，绝不探测**（非公开接口，随时会变；用户明确要求）。
- *
- * ## 为什么不用 `api.github.com`
- *
- * 未认证限流 **60 次/小时/IP**，而且是**按出口 IP 共享**的 —— 一个公共 WiFi 下几十个人就能耗光。
- * `github.com/.../releases/latest` 只返回 302，读 `Location` 头就够，**不消耗 API 额度**。
- *
- * ## Gitee 的坑
- *
- * raw 会 302 到 `raw.giteeusercontent.com/...?signature=…`（签名 URL），
- * `HttpURLConnection` 默认跟随重定向即可；实测 Android UA 也放行，无防盗链。
- *
- * 文件在**镜像库根目录**（`Frederic22/HyperExtreme`，2026-11-16 起不再单独开配置库 ——
- * 账号下只剩一个 92 字节的 JSON 是风控画像问题），文件名 `config.json`（全小写），
- * **分支是 `main`** —— 「库 / 分支 / 文件名」三处任一写错都是 404。
- *
- * ⚠️ `config.json` 是**在 Gitee 网页上直接加**的，不在本地仓库里：
- * **别用「重新导入」或 `push --force` 覆盖这个库**，否则文件会被删掉、更新检查当场断。
- * （用户 2026-11-16：「不同步不要紧，我也没打算同步」。）
- *
- * ## 版本判据
- *
- * **只看 `versionCode`**（用户 2026-11-16 定：可能出现"版本名不变、只改 code"的情况）。
- * GitHub 兜底解析不到 tag 里的 `(code)` 时**直接判「已是最新」**，不做名称比较。
- */
+/** 通过分支的 GitHub Releases 检查更新，比较 APK 的 versionCode。 */
 object UpdateChecker {
 
     private const val TAG = "HX-UPDATE"
 
-    /** 主源：Gitee 镜像库根目录的 `config.json`（分支 `main`、文件名全小写 —— 三处都别改）。 */
-    const val URL_GITEE =
-        "https://gitee.com/Frederic22/HyperExtreme/raw/main/config.json"
-
-    /** 兜底：GitHub 的 releases/latest（**网页地址**，不是 api.github.com）。 */
-    private const val URL_GITHUB_LATEST =
-        "https://github.com/22Frederic/HyperExtreme/releases/latest"
-
-    /** 发布页（"选择平台"弹窗的三项，链接写死在模块内 —— 用户 2026-11-16 定）。 */
-    const val RELEASE_QUARK = "https://pan.quark.cn/s/387bd3bae835"
-    const val RELEASE_BAIDU = "https://pan.baidu.com/s/1YIsIfuvBsZwGOQDm40CAeA?pwd=4eid"
-    const val RELEASE_GITHUB = "https://github.com/22Frederic/HyperExtreme/releases"
+    private const val REPOSITORY = "XTG-xtg/HyperExtremealive"
+    const val REPOSITORY_URL = "https://github.com/" + REPOSITORY
+    const val RELEASE_GITHUB = REPOSITORY_URL + "/releases"
+    private const val URL_GITHUB_LATEST = RELEASE_GITHUB + "/latest"
+    private const val URL_GITHUB_API = "https://api.github.com/repos/" + REPOSITORY + "/releases/latest"
 
     private const val TIMEOUT_MS = 8000
 
     /** tag 末尾的 `(123456)`（`1.0Beta5(1050000)`）。 */
     private val TAG_CODE = Regex("\\((\\d+)\\)\\s*$")
+    private val NOTES_CODE = Regex("""(?im)^\s*[-*]?\s*[*_`]*versionCode[*_`]*\s*[:=：]?\s*[*_`]*(\d+)\b""")
+    private val SEMVER_PREFIX = Regex("""^(\d+(?:\.\d+)*)(?:[._\- ]+(.*))?$""")
+    private val SUFFIX_TOKEN = Regex("""\d+|[A-Za-z]+""")
+    private val PRERELEASE_TOKENS = setOf("alpha", "a", "beta", "b", "rc", "pre", "preview", "dev", "snapshot")
 
     /** 检查结果。 */
     sealed interface Result {
-        /** 有新版。[versionName] 用于展示（Gitee 给 `versionName`，GitHub 给 tag 去掉括号那段）。 */
+        /** 有新版。[versionName] 取自发布名称或标签。 */
         data class Newer(val versionName: String, val versionCode: Int) : Result
 
         /** 已是最新。 */
@@ -80,16 +45,11 @@ object UpdateChecker {
      * **同一时刻只允许一个请求在飞**（用户狂点、自动 + 手动撞车）。
      *
      * 撞上就返回 [Result.Failed] —— 调用方（手动）会弹"检测更新失败"，
-     * 虽然文案不精确，但概率极低（一次请求 < 1s），比多线程同时打 Gitee 好。
+     * 虽然文案不精确，但概率极低（更新检查包含网络请求）。
      */
     private val inFlight = AtomicBoolean(false)
 
-    /**
-     * 本机**实际安装**的 `versionCode`。
-     *
-     * 用 `PackageManager` 而不是 `BuildConfig`：项目没开 `buildFeatures.buildConfig`
-     * （AGP 8 默认关），而且这个值是"装上去的那个包"的真实版本，比编译期常量更贴合"要不要更新"。
-     */
+    /** 当前已安装 APK 的 versionCode。 */
     fun localVersionCode(context: Context): Int = runCatching {
         context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode.toInt()
     }.getOrDefault(0)
@@ -99,96 +59,135 @@ object UpdateChecker {
      *
      * @param localCode 本机 versionCode，见 [localVersionCode]
      */
-    fun check(localCode: Int): Result {
+    fun check(localCode: Int, localVersionName: String = BuildConfig.VERSION_NAME): Result {
         if (!inFlight.compareAndSet(false, true)) {
             Log.i(TAG, "已有一次检查在飞，本次忽略")
             return Result.Failed
         }
         try {
-            gitee(localCode)?.let {
-                Log.i(TAG, "Gitee → $it")
-                return it
-            }
-            github(localCode)?.let {
-                Log.i(TAG, "GitHub 兜底 → $it")
-                return it
-            }
-            Log.i(TAG, "两个源都没拿到结果")
-            return Result.Failed
+            return githubApi(localCode, localVersionName)
+                ?: githubRedirect(localCode, localVersionName)
+                ?: Result.Failed
         } finally {
             inFlight.set(false)
         }
     }
 
-    // ────────────────────────────── 主源 ──────────────────────────────
-
-    /** 读 Gitee 的 `config.json`；网络/格式失败都返回 null（交给 GitHub 兜底）。 */
-    private fun gitee(localCode: Int): Result? = runCatching {
-        val text = get(URL_GITEE) ?: return@runCatching null
-        val o = JSONObject(text)
-        val code = o.optInt("versionCode", -1)
-        if (code <= 0) {
-            Log.w(TAG, "Gitee 配置里没有有效的 versionCode")
-            return@runCatching null
-        }
-        val name = o.optString("versionName", "").ifEmpty { "新版本" }
-        if (code > localCode) Result.Newer(name, code) else Result.Latest
-    }.getOrNull()
-
-    // ────────────────────────────── 兜底 ──────────────────────────────
-
-    /**
-     * 只读 302 的 `Location`，从 `/releases/tag/1.0Beta5(1050000)` 拿 tag。
-     *
-     * 解析不到 `(code)` ⇒ **直接判已是最新**（用户 2026-11-16 定，不做名称比较）。
-     */
-    private fun github(localCode: Int): Result? = runCatching {
-        val conn = open(URL_GITHUB_LATEST, followRedirect = false) ?: return@runCatching null
+    private fun githubApi(localCode: Int, localVersionName: String): Result? = runCatching {
+        val conn = open(URL_GITHUB_API) ?: return@runCatching null
         try {
             val status = conn.responseCode
-            if (status !in 300..399) {
-                Log.w(TAG, "GitHub latest 没有返回 302（$status）")
+            if (status != HttpURLConnection.HTTP_OK) {
+                Log.w(TAG, "GitHub Releases API 返回 $status")
                 return@runCatching null
             }
-            val loc = conn.getHeaderField("Location") ?: return@runCatching null
-            val tag = loc.substringAfterLast('/').trim()
-            val m = TAG_CODE.find(tag) ?: run {
-                Log.i(TAG, "GitHub tag 里没有 (code)：$tag ⇒ 按已是最新处理")
-                return@runCatching Result.Latest
+            val release = JSONObject(conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+            val tag = release.optString("tag_name")
+            val rawName = release.optString("name").ifBlank { displayTag(tag) }
+            val remoteCode = readCode(TAG_CODE, tag)
+                ?: readCode(NOTES_CODE, release.optString("body"))
+            if (remoteCode != null) {
+                compare(localCode, remoteCode, rawName)
+            } else {
+                compareVersionNames(localVersionName, tag, rawName)
             }
-            val remote = m.groupValues[1].toIntOrNull() ?: return@runCatching Result.Latest
-            val name = tag.replace(TAG_CODE, "").trim().ifEmpty { "新版本" }
-            if (remote > localCode) Result.Newer(name, remote) else Result.Latest
         } finally {
-            runCatching { conn.disconnect() }
+            conn.disconnect()
         }
     }.getOrNull()
 
-    // ────────────────────────────── HTTP ──────────────────────────────
-
-    /** GET 一个文本（失败返回 null，**不抛**）。 */
-    private fun get(url: String): String? = runCatching {
-        val conn = open(url, followRedirect = true) ?: return@runCatching null
+    /** API 不可用时，通过同一仓库的 Releases 跳转读取标签（优先比对 versionCode，缺失时按语义版本号兜底）。 */
+    private fun githubRedirect(localCode: Int, localVersionName: String): Result? = runCatching {
+        val conn = open(URL_GITHUB_LATEST) ?: return@runCatching null
         try {
-            if (conn.responseCode !in 200..299) {
-                Log.w(TAG, "GET $url → ${conn.responseCode}")
-                return@runCatching null
+            if (conn.responseCode !in 300..399) return@runCatching null
+            val location = conn.getHeaderField("Location") ?: return@runCatching null
+            val path = URI(location).path ?: return@runCatching null
+            if (!path.contains("/releases/tag/")) return@runCatching null
+            val tag = path.substringAfter("/releases/tag/").trim()
+            if (tag.isEmpty()) return@runCatching null
+            val remoteCode = readCode(TAG_CODE, tag)
+            if (remoteCode != null) {
+                compare(localCode, remoteCode, displayTag(tag))
+            } else {
+                compareVersionNames(localVersionName, tag, displayTag(tag))
             }
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         } finally {
-            runCatching { conn.disconnect() }
+            conn.disconnect()
         }
     }.getOrNull()
 
-    private fun open(url: String, followRedirect: Boolean): HttpURLConnection? = runCatching {
+    private fun readCode(pattern: Regex, source: String): Int? =
+        pattern.find(source)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 }
+
+    private fun normalizeVersionLabel(raw: String): String =
+        raw.replace(TAG_CODE, "").trim().trimStart('v', 'V').trim().ifEmpty { "新版本" }
+
+    private fun displayTag(tag: String): String = normalizeVersionLabel(tag)
+
+    private fun compare(localCode: Int, remoteCode: Int, name: String): Result =
+        if (remoteCode > localCode) Result.Newer(normalizeVersionLabel(name), remoteCode) else Result.Latest
+
+    private data class ParsedVersion(val core: List<Int>, val suffix: List<String>)
+
+    private fun parseVersion(raw: String): ParsedVersion? {
+        val cleaned = raw.replace(TAG_CODE, "").trim().trimStart('v', 'V').trim()
+        val match = SEMVER_PREFIX.matchEntire(cleaned) ?: return null
+        val core = match.groupValues[1].split('.').map { it.toIntOrNull() ?: return null }
+        val tail = match.groupValues[2]
+        val suffix = if (tail.isBlank()) emptyList() else SUFFIX_TOKEN.findAll(tail).map { it.value }.toList()
+        return ParsedVersion(core, suffix)
+    }
+
+    private fun compareVersionNames(localRaw: String, remoteTag: String, displayName: String): Result? {
+        val local = parseVersion(localRaw) ?: return null
+        val remote = parseVersion(remoteTag) ?: return null
+        val diff = compareParsedVersions(remote, local)
+        return if (diff > 0) Result.Newer(normalizeVersionLabel(displayName), 0) else Result.Latest
+    }
+
+    private fun compareParsedVersions(a: ParsedVersion, b: ParsedVersion): Int {
+        val maxCore = maxOf(a.core.size, b.core.size)
+        for (i in 0 until maxCore) {
+            val av = a.core.getOrElse(i) { 0 }
+            val bv = b.core.getOrElse(i) { 0 }
+            if (av != bv) return av.compareTo(bv)
+        }
+        if (a.suffix.isEmpty() && b.suffix.isEmpty()) return 0
+        if (a.suffix.isEmpty()) {
+            return if (b.suffix.first().lowercase() in PRERELEASE_TOKENS) 1 else -1
+        }
+        if (b.suffix.isEmpty()) {
+            return if (a.suffix.first().lowercase() in PRERELEASE_TOKENS) -1 else 1
+        }
+        val maxSuffix = maxOf(a.suffix.size, b.suffix.size)
+        for (i in 0 until maxSuffix) {
+            val at = a.suffix.getOrNull(i) ?: return -1
+            val bt = b.suffix.getOrNull(i) ?: return 1
+            val an = at.toIntOrNull()
+            val bn = bt.toIntOrNull()
+            val cmp = when {
+                an != null && bn != null -> an.compareTo(bn)
+                an != null -> 1
+                bn != null -> -1
+                else -> at.compareTo(bt, ignoreCase = true)
+            }
+            if (cmp != 0) return cmp
+        }
+        return 0
+    }
+
+    private fun open(url: String): HttpURLConnection? = runCatching {
         (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = TIMEOUT_MS
             readTimeout = TIMEOUT_MS
-            instanceFollowRedirects = followRedirect
+            instanceFollowRedirects = false
             requestMethod = "GET"
             // 有些 CDN 对空 UA 更严格；带上自己的名字，也方便对方识别流量来源
-            setRequestProperty("User-Agent", "HyperExtreme-UpdateChecker")
-            setRequestProperty("Accept", "application/json, text/plain, */*")
+            setRequestProperty("User-Agent", "HyperExtreme-Alive-UpdateChecker")
+            if (url == URL_GITHUB_API) {
+                setRequestProperty("Accept", "application/vnd.github+json")
+            }
         }
     }.getOrNull()
 }

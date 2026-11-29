@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
+import com.frederic22.hyperextreme.BuildConfig
 import com.frederic22.hyperextreme.hook.Coexist
 import com.frederic22.hyperextreme.hook.HookRuntime
 import com.frederic22.hyperextreme.vivo.VivoPresetStore
@@ -22,7 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 internal object VivoCoexistBridge {
 
-    private const val MODULE_PACKAGE = "com.frederic22.hyperextreme"
+    private const val MODULE_PACKAGE = BuildConfig.APPLICATION_ID
     private const val CLS_DOZE_HOST = "com.android.systemui.statusbar.phone.DozeServiceHost"
     private const val METHOD_SET_SCRIM = "setAodDimmingScrim"
 

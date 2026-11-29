@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.PowerManager
 import android.os.SystemClock
+import com.frederic22.hyperextreme.BuildConfig
 import com.frederic22.hyperextreme.data.MaskProvider
 
 /**
@@ -20,7 +21,7 @@ import com.frederic22.hyperextreme.data.MaskProvider
  */
 internal object ScreenFlash {
 
-    const val ACTION = "com.frederic22.hyperextreme.action.FLASH"
+    const val ACTION = BuildConfig.APPLICATION_ID + ".action.FLASH"
     const val EXTRA_TOKEN = "token"
 
     @Volatile

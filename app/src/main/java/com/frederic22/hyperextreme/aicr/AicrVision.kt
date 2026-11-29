@@ -103,7 +103,7 @@ internal object AicrVision {
     /**
      * 抠图：以**调用方自己的 uid** bind 系统服务。
      *
-     * 服务端会主动打印 `调用方 uid: 10335 nameForUID:com.frederic22.hyperextreme`，
+     * 服务端会主动打印 `调用方 uid: 10335 nameForUID:<模块包名>`，
      * 说明它是公开接受普通应用的，不是钻空子。
      */
     fun segment(ctx: Context, src: Bitmap): Result {
@@ -317,7 +317,7 @@ internal object AicrVision {
      *
      * release 包的 `Log.i` 在 HyperOS 上被日志白名单拦掉 —— LSPosed 日志里看不到 App 侧
      * 任何输出，`HX-AICR` 那条 TAG 从没出现在用户日志里。唯一能带出来的通道是
-     * `run_log.txt`（`/data/user/0/com.frederic22.hyperextreme/run_log.txt`，见 [RunLog]）。
+     * `run_log.txt`（`context.dataDir/run_log.txt`，见 [RunLog]）。
      *
      * 记的内容直接对应根因：
      * * `显式/隐式 bind 抛 XxxException: …` → 组件启动被管控（链式启动那套）

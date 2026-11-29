@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.view.Surface
+import com.frederic22.hyperextreme.data.MaskProvider
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -39,7 +40,7 @@ import java.nio.FloatBuffer
  * ## 层图从哪来
  *
  * SystemUI 读不到模块私有目录，所以走后者的 ContentProvider：
- * `content://com.frederic22.hyperextreme.provider/spatial/<key>/layerN.webp`。
+ * `content://<模块包名>.provider/spatial/<key>/layerN.webp`。
  *
  * ## 当前阶段（静态）
  *
@@ -54,7 +55,7 @@ import java.nio.FloatBuffer
  */
 internal object SpatialRenderer {
 
-    private const val AUTHORITY = "com.frederic22.hyperextreme.provider"
+    private const val AUTHORITY = MaskProvider.AUTHORITY
 
     /**
      * 挂哪条壁纸 leash —— `true` = 锁屏壁纸，`false` = 桌面壁纸。

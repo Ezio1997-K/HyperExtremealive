@@ -64,6 +64,7 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.Dp
@@ -83,6 +84,7 @@ import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.frederic22.hyperextreme.R
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.ui.icons.CheckCircleOutlineIcon
 import com.frederic22.hyperextreme.ui.icons.ErrorOutlineIcon
@@ -335,13 +337,13 @@ private fun MaskSwapShell(
                     ) { page ->
                         val tab = Tab.entries[page]
                         TabHost(
-                            title = tab.label,
+                            title = if (tab == Tab.Home) stringResource(R.string.app_name) else tab.label,
                             onRestartAod = { askRestartAod = true },
-                            // 关于页照 miuix demo：顶栏不展开大标题（body 用 logo 当大标题），
+                            // 关于页照 miuix demo：顶栏不展开大标题（正文显示模块名称），
                             // 顶栏小标题在 logo 区滚过 35% 之后才浮现。
                             expandable = tab != Tab.About,
                             titleFadeDistance = if (tab == Tab.About) 220.dp else null,
-                            // 主页：无滚动 ⇒ 顶栏三项全钉死（无标题 / 玻璃钮常驻 / 模糊带常驻）。
+                            // 主页固定显示模块标题、玻璃按钮和模糊带。
                             chromeAlwaysOn = tab == Tab.Home,
                             // 主页不画底部渐隐纱（它自己那条整片模糊已覆盖底部），其余三页保留。
                             //
@@ -794,9 +796,9 @@ private fun TabHost(
             //（按钮只剩图标、没有玻璃底）。
             isContentScrolled = if (chromeAlwaysOn) true else pageScroll.value > 0,
             largeTitle = title,
-            // 关于页：不展开大标题（body 里用 logo 当大标题），且顶栏标题随滚动浮现。
+            // 关于页：不展开大标题（正文显示模块名称），且顶栏标题随滚动浮现。
             expandable = expandable && !chromeAlwaysOn,
-            titleAlpha = if (chromeAlwaysOn) ({ 0f }) else titleAlpha,
+            titleAlpha = titleAlpha,
             backdrop = blurBackdrop,
             // `chromeAlwaysOn`（主页）传 null：新版渐进模糊带改由 `maskProgress`（`isContentScrolled`
             // 驱动）和 `collapsedFraction` 驱动，不再需要旧的 `visualContentOffset` ——
@@ -972,7 +974,7 @@ internal fun TabColumn(content: @Composable () -> Unit) {
  * ## 布局不是"几行文字排成一列"，而是三个盒子叠着放
  *
  * 照搬它的做法（它自己的注释写明是学 KernelSU 的 HomeMiuix 卡片）：
- * 左上 = 状态 + 版本号，左下 = `HyperExtreme`，右下 = 一个 **110dp 的大图标故意溢出卡片**
+ * 左上 = 状态 + 版本号，左下 = 模块名称，右下 = 一个 **110dp 的大图标故意溢出卡片**
  * （`offset(27dp, 31dp)` 把它推出右下角，溢出部分靠卡片裁切）——
  * 左下与右下在对角上互相抵住，中间那片空正是"不显拥挤"的关键；三样排成一列就会挤在顶部。
  *
@@ -1111,7 +1113,7 @@ internal fun BigStatusCard(
                         .padding(16.dp, 10.dp),
                     contentAlignment = Alignment.BottomStart,
                 ) {
-                    Text(text = "HyperExtreme", fontSize = 16.sp, fontWeight = FontWeight.Medium)
+                    Text(text = stringResource(R.string.app_name), fontSize = 16.sp, fontWeight = FontWeight.Medium)
                 }
                 // 左上角：状态 + 版本号。
                 Box(

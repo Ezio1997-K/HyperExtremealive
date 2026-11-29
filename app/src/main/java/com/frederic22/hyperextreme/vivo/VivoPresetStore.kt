@@ -9,6 +9,7 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import android.util.Log
+import com.frederic22.hyperextreme.BuildConfig
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -28,37 +29,37 @@ import java.util.zip.ZipInputStream
 object VivoPresetStore {
 
     /** 模块与 SystemUI 间控制广播签名权限（`AndroidManifest.xml` 声明 `protectionLevel="signature"`）。 */
-    const val PERM_VIVO_BRIDGE = "com.frederic22.hyperextreme.permission.VIVO_BRIDGE"
+    const val PERM_VIVO_BRIDGE = BuildConfig.APPLICATION_ID + ".permission.VIVO_BRIDGE"
 
-    const val ACTION_VIVO_RELOAD = "com.frederic22.hyperextreme.ACTION_VIVO_RELOAD"
-    const val ACTION_VIVO_COEXIST = "com.frederic22.hyperextreme.ACTION_VIVO_COEXIST"
-    const val ACTION_VIVO_COEXIST_QUERY = "com.frederic22.hyperextreme.ACTION_VIVO_COEXIST_QUERY"
+    const val ACTION_VIVO_RELOAD = BuildConfig.APPLICATION_ID + ".ACTION_VIVO_RELOAD"
+    const val ACTION_VIVO_COEXIST = BuildConfig.APPLICATION_ID + ".ACTION_VIVO_COEXIST"
+    const val ACTION_VIVO_COEXIST_QUERY = BuildConfig.APPLICATION_ID + ".ACTION_VIVO_COEXIST_QUERY"
     const val EXTRA_MUSIC_COVER = "music_cover"
-    const val ACTION_VIVO_SYNC_REQUEST = "com.frederic22.hyperextreme.ACTION_VIVO_SYNC_REQUEST"
+    const val ACTION_VIVO_SYNC_REQUEST = BuildConfig.APPLICATION_ID + ".ACTION_VIVO_SYNC_REQUEST"
 
-    const val ACTION_VIVO_AOD_CONFIG = "com.frederic22.hyperextreme.ACTION_VIVO_AOD_CONFIG"
+    const val ACTION_VIVO_AOD_CONFIG = BuildConfig.APPLICATION_ID + ".ACTION_VIVO_AOD_CONFIG"
     const val EXTRA_VIVO_AOD_ACTIVE = "vivo_aod_active"
     const val EXTRA_VIVO_AOD_BRIGHTNESS = "vivo_aod_brightness"
 
-    const val ACTION_VIVO_LIQUID_TOUCH_MAP = "com.frederic22.hyperextreme.ACTION_VIVO_LIQUID_TOUCH_MAP"
+    const val ACTION_VIVO_LIQUID_TOUCH_MAP = BuildConfig.APPLICATION_ID + ".ACTION_VIVO_LIQUID_TOUCH_MAP"
     const val EXTRA_LIQUID_ACTIVE = "liquid_active"
     const val EXTRA_LIQUID_TOUCH_MAP = "liquid_touch_map"
     const val EXTRA_LIQUID_REVISION = "liquid_revision"
 
-    const val ACTION_VIVO_LIQUID_TAP = "com.frederic22.hyperextreme.ACTION_VIVO_LIQUID_TAP"
+    const val ACTION_VIVO_LIQUID_TAP = BuildConfig.APPLICATION_ID + ".ACTION_VIVO_LIQUID_TAP"
     const val EXTRA_TAP_X = "tap_x"
     const val EXTRA_TAP_Y = "tap_y"
     const val EXTRA_TAP_REVISION = "tap_revision"
 
     /** 桌面液态壁纸触摸选区同步给 SystemUI（携带原始手势时间与单调序号）。 */
-    const val ACTION_VIVO_LIQUID_DESKTOP_TAP = "com.frederic22.hyperextreme.ACTION_VIVO_LIQUID_DESKTOP_TAP"
+    const val ACTION_VIVO_LIQUID_DESKTOP_TAP = BuildConfig.APPLICATION_ID + ".ACTION_VIVO_LIQUID_DESKTOP_TAP"
     const val EXTRA_DESKTOP_SUPPRESS = "desktop_suppress"
     const val EXTRA_TAP_DOWN_TIME = "tap_down_time"
     const val EXTRA_TAP_EVENT_TIME = "tap_event_time"
     const val EXTRA_DESKTOP_TAP_SEQ = "desktop_tap_seq"
 
     /** 液态壁纸锁屏景深状态与动画播放状态同步给 SystemUI 独立景深层。 */
-    const val ACTION_VIVO_LIQUID_DEPTH_STATE = "com.frederic22.hyperextreme.ACTION_VIVO_LIQUID_DEPTH_STATE"
+    const val ACTION_VIVO_LIQUID_DEPTH_STATE = BuildConfig.APPLICATION_ID + ".ACTION_VIVO_LIQUID_DEPTH_STATE"
     const val EXTRA_DEPTH_ACTIVE = "depth_active"
     const val EXTRA_DEPTH_PRESET_ID = "depth_preset_id"
     const val EXTRA_DEPTH_STAMP = "depth_stamp"

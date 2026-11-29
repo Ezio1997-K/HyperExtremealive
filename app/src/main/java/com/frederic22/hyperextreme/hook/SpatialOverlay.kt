@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
+import com.frederic22.hyperextreme.data.MaskProvider
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -47,7 +48,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 internal object SpatialOverlay {
 
-    private const val AUTHORITY = "com.frederic22.hyperextreme.provider"
+    private const val AUTHORITY = MaskProvider.AUTHORITY
 
     /** 系统的前景层（`res/layout/keyguard_panel_view.xml` 第 3 个子层）。 */
     private const val ID_FOREGROUND_LAYER = "keyguard_foreground_layer"

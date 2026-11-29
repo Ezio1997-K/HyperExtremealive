@@ -16,7 +16,7 @@ echo "APK = $APK"
 md5sum "$APK"
 $ADB install -r "$APK" 2>&1 | tail -1
 
-NEW=$($ADB shell pm path com.frederic22.hyperextreme | sed 's/^package://' | tr -d '\r')
+NEW=$($ADB shell pm path com.xtg.hyperextremealive | sed 's/^package://' | tr -d '\r')
 echo "实际路径 = $NEW"
 [ -z "$NEW" ] && { echo "!! 取不到安装路径"; exit 1; }
 
@@ -28,12 +28,12 @@ python - "$NEW" <<'PYEOF'
 import sqlite3, sys
 p = "./mc_sync_local.db"
 c = sqlite3.connect(p)
-c.execute("UPDATE modules SET apk_path=? WHERE module_pkg_name='com.frederic22.hyperextreme'", (sys.argv[1],))
+c.execute("UPDATE modules SET apk_path=? WHERE module_pkg_name='com.xtg.hyperextremealive'", (sys.argv[1],))
 c.commit()
 print("apk_path ->", [r[0] for r in c.execute(
-    "SELECT apk_path FROM modules WHERE module_pkg_name='com.frederic22.hyperextreme'")])
+    "SELECT apk_path FROM modules WHERE module_pkg_name='com.xtg.hyperextremealive'")])
 print("scope    ->", [r[0] for r in c.execute(
-    "SELECT app_pkg_name FROM scope WHERE module_pkg_name='com.frederic22.hyperextreme'")])
+    "SELECT app_pkg_name FROM scope WHERE module_pkg_name='com.xtg.hyperextremealive'")])
 c.close()
 PYEOF
 $ADB push ./mc_sync_local.db /data/local/tmp/mc_sync_local.db >/dev/null

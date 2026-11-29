@@ -22,6 +22,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.view.Choreographer
 import android.view.Surface
+import com.frederic22.hyperextreme.BuildConfig
 import com.frederic22.hyperextreme.data.AliveDynamicFlag
 import com.frederic22.hyperextreme.data.AliveDynamicStyleSpec
 import com.frederic22.hyperextreme.hook.Coexist
@@ -48,7 +49,7 @@ import kotlin.math.min
 internal object AliveDynamicRenderer {
 
     private const val TAG = "ALIVE_DYN"
-    private const val MODULE_PACKAGE = "com.frederic22.hyperextreme"
+    private const val MODULE_PACKAGE = BuildConfig.APPLICATION_ID
     private const val REMOUNT_DEBOUNCE_MS = 500L
     private const val MOUNT_RETRY_DELAY_MS = 250L
     private const val MAX_MOUNT_RETRIES = 24

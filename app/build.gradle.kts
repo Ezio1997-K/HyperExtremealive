@@ -33,11 +33,11 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.frederic22.hyperextreme"
+        applicationId = "com.xtg.hyperextremealive"
         minSdk = 33
         targetSdk = 37
-        versionCode = 1101034
-        versionName = "1.1 Beta1"
+        versionCode = 1101035
+        versionName = "1.1-alive.1"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -91,6 +91,7 @@ android {
     }
 
     buildFeatures {
+        buildConfig = true
         compose = true
     }
 
@@ -100,9 +101,12 @@ android {
     }
 
     packaging {
-        // dex 压缩进 APK（minSdk >= 28 时 AGP 默认是不压缩、安装时直接 mmap，
-        // 体积会大 20MB 左右）。这里要的是包小，所以打开 legacy 打包。
+        // dex / jniLibs 压缩进 APK（minSdk >= 28 时 AGP 默认不压缩以便直接 mmap，
+        // 仅 libonnxruntime.so 就会多占 ~20MB）。开启 legacy 打包压缩 .dex 与 .so。
         dex {
+            useLegacyPackaging = true
+        }
+        jniLibs {
             useLegacyPackaging = true
         }
         resources {

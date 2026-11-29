@@ -28,6 +28,7 @@ import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
+import com.frederic22.hyperextreme.BuildConfig
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.MaskProvider
 import io.github.libxposed.api.XposedInterface
@@ -130,7 +131,7 @@ import kotlin.math.sin
  */
 internal object ParallaxBg {
 
-    const val ACTION = "com.frederic22.hyperextreme.action.PARALLAX_BG"
+    const val ACTION = BuildConfig.APPLICATION_ID + ".action.PARALLAX_BG"
     const val EXTRA_TOKEN = "token"
     const val EXTRA_ON = "on"
 

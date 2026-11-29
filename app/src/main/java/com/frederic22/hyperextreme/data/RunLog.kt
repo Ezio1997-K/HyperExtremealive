@@ -16,7 +16,7 @@ import java.util.Locale
  * * 每次「立即替换」把整段结果日志**追加**到应用数据目录下的文本文件；
  * * 每条带时间戳，最多保留 [MAX_LINES] 行（超了从最早的开始丢）。
  *
- * 文件路径：`/data/user/0/com.frederic22.hyperextreme/run_log.txt`（`context.dataDir` 下，
+ * 文件路径：`context.dataDir/run_log.txt`（`context.dataDir` 下，
  * 就是用户指定的那个目录）。用 root 或 MT 管理器直接看即可。
  */
 object RunLog {

@@ -26,6 +26,7 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.view.Surface
 import com.frederic22.hyperextreme.data.MaskPrefs
+import com.frederic22.hyperextreme.data.MaskProvider
 import com.frederic22.hyperextreme.data.RasterFlag
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -62,7 +63,7 @@ import kotlin.math.roundToInt
  */
 internal object RasterRenderer {
 
-    private const val AUTHORITY = "com.frederic22.hyperextreme.provider"
+    private const val AUTHORITY = MaskProvider.AUTHORITY
 
     // ───────────────────────────── 线程 / 生命周期 ─────────────────────────────
 

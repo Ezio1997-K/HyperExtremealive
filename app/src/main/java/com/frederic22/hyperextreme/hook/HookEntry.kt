@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Bundle
 import android.util.Log
 import android.view.View
+import com.frederic22.hyperextreme.BuildConfig
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.MaskRole
 import io.github.libxposed.api.XposedInterface
@@ -2132,7 +2133,7 @@ class HookEntry : XposedModule() {
     private companion object {
         const val TAG = "HyperExtreme"
         const val TARGET_PACKAGE = "com.miui.aod"
-        const val MODULE_PACKAGE = "com.frederic22.hyperextreme"
+        const val MODULE_PACKAGE = BuildConfig.APPLICATION_ID
 
         /**
          * 手工维护的构建标记 —— 只为了在日志里一眼看出"装的到底是哪一版"。

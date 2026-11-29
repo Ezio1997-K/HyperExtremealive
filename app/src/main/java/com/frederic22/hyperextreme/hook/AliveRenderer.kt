@@ -23,6 +23,7 @@ import com.frederic22.hyperextreme.data.AliveFlag
 import com.frederic22.hyperextreme.data.AliveStore
 import com.frederic22.hyperextreme.data.AliveStyleSpec
 import com.frederic22.hyperextreme.data.MaskPrefs
+import com.frederic22.hyperextreme.data.MaskProvider
 import com.frederic22.hyperextreme.data.SpatialFlag
 import java.io.File
 import java.nio.ByteBuffer
@@ -69,7 +70,7 @@ internal object AliveRenderer {
      * [AliveGlCore.stateFor] 读 `aodCenterY` 即可重新启用。
      */
     private const val AOD_CLOCK_FOLLOW = false
-    private const val AUTHORITY = "com.frederic22.hyperextreme.provider"
+    private const val AUTHORITY = MaskProvider.AUTHORITY
 
     /**
      * 留光的取景框高度 / 屏高（`LIUGUANG_FRAG` 的 `uContentZoom`）。

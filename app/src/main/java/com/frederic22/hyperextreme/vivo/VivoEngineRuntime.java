@@ -71,8 +71,8 @@ public final class VivoEngineRuntime extends ContextWrapper {
                  FileLock ignored = ch.lock()) {
                 code = unpackLocked(host, cacheDir, "engine.apk");
                 textures = unpackLocked(host, cacheDir, "textures.zip");
-                File pag = unpackLocked(host, cacheDir, "libpag.so");
-                File avc = unpackLocked(host, cacheDir, "libffavc.so");
+                File pag = unpackLocked(host, cacheDir, "libpag.so.bin");
+                File avc = unpackLocked(host, cacheDir, "libffavc.so.bin");
                 nativeDir = ensureDir(
                     new File(host.getCodeCacheDir(), "vivo-native-" + pag.getName() + "-" + avc.getName()),
                     "Cannot prepare Vivo native library directory"

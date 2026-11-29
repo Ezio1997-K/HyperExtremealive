@@ -3,6 +3,7 @@ package com.frederic22.hyperextreme.hook
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.view.View
+import com.frederic22.hyperextreme.data.AliveDynamicFlag
 import com.frederic22.hyperextreme.data.AliveFlag
 import com.frederic22.hyperextreme.data.InfinityFlag
 import io.github.libxposed.api.XposedInterface
@@ -162,7 +163,8 @@ internal object AliveAodHost {
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - aliveAt < CACHE_MS) return aliveValue
         aliveValue = HookRuntime.systemProperty(AliveFlag.PROP_ACTIVE) == "1" ||
-            HookRuntime.systemProperty(InfinityFlag.PROP_ACTIVE) == "1"
+            HookRuntime.systemProperty(InfinityFlag.PROP_ACTIVE) == "1" ||
+            HookRuntime.systemProperty(AliveDynamicFlag.PROP_ACTIVE) == "1"
         aliveAt = now
         return aliveValue
     }

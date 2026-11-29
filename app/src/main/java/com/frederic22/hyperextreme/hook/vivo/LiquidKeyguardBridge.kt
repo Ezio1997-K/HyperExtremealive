@@ -11,6 +11,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import com.frederic22.hyperextreme.BuildConfig
 import com.frederic22.hyperextreme.hook.Coexist
 import com.frederic22.hyperextreme.hook.HookRuntime
 import com.frederic22.hyperextreme.vivo.VivoLiquidTapGesture
@@ -37,7 +38,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 internal object LiquidKeyguardBridge {
 
-    private const val MODULE_PACKAGE = "com.frederic22.hyperextreme"
+    private const val MODULE_PACKAGE = BuildConfig.APPLICATION_ID
     private const val CLS_PANEL = "com.android.keyguard.injector.KeyguardPanelViewInjector"
     private const val CLS_DOUBLE_TAP = "com.android.keyguard.DoubleTapHelper"
     private const val LIQUID_DOUBLE_TAP_GUARD_MS = 450L

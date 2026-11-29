@@ -7,6 +7,7 @@ import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.Parcelable
 import android.util.Log
+import com.frederic22.hyperextreme.BuildConfig
 
 /**
  * 与 `com.xiaomi.aicr` 的**线上协议**（2026-11-19 抽出）。
@@ -53,7 +54,7 @@ internal object AicrProtocol {
     // 用 `setPackage` 定向；`MAGIC` 只是防误触，不是安全边界
     // （AICR 侧 receiver 是动态注册的，也只能靠这个区分）。
 
-    const val ACTION_SEGMENT = "com.frederic22.hyperextreme.AICR_SEGMENT"
+    const val ACTION_SEGMENT = BuildConfig.APPLICATION_ID + ".AICR_SEGMENT"
     const val EXTRA_MAGIC = "magic"
     const val EXTRA_IN_URI = "in_uri"
     const val EXTRA_OUT_URI = "out_uri"
@@ -69,7 +70,7 @@ internal object AicrProtocol {
      * `RuntimeException: Not allowed to write file descriptors here`（2026-11-19 真机实测）。
      * 所以改成「复制到 provider 目录 + 广播传 content:// Uri + 临时授权」。
      */
-    const val AUTHORITY = "com.frederic22.hyperextreme.aicr"
+    const val AUTHORITY = BuildConfig.APPLICATION_ID + ".aicr"
 
     /** `content://` 形式的文件 Uri（名字必须落在 provider 允许的那一层）。 */
     fun fileUri(name: String): String = "content://$AUTHORITY/$name"

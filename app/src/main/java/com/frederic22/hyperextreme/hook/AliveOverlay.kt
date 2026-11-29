@@ -15,6 +15,7 @@ import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import com.frederic22.hyperextreme.data.AliveFlag
+import com.frederic22.hyperextreme.data.MaskProvider
 
 /**
  * Alive 壁纸的**锁屏景深主体层**（2026-11-08）。
@@ -51,7 +52,7 @@ import com.frederic22.hyperextreme.data.AliveFlag
  */
 internal object AliveOverlay {
 
-    private const val AUTHORITY = "com.frederic22.hyperextreme.provider"
+    private const val AUTHORITY = MaskProvider.AUTHORITY
     private const val ID_DEDUCTED = "deducted_image_view"
     private const val SYSTEMUI_PKG = "com.android.systemui"
 

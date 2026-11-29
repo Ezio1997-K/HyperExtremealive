@@ -20,8 +20,6 @@ import top.yukonga.miuix.kmp.theme.LocalDismissState
  * 所以不走 Gitee 配置，省掉一个可能不同步的字段。
  */
 internal val ReleaseEntries = listOf(
-    "打开夸克网盘" to UpdateChecker.RELEASE_QUARK,
-    "打开百度网盘" to UpdateChecker.RELEASE_BAIDU,
     "打开Github Release" to UpdateChecker.RELEASE_GITHUB,
 )
 
@@ -43,9 +41,11 @@ internal fun UpdateFoundDialog(
     onDismissRequest: () -> Unit,
     onConfirm: () -> Unit,
 ) {
+    val displayVersion = versionName.trim().trimStart('v', 'V').trim().ifEmpty { versionName.trim() }
+    val versionSummary = if (versionCode > 0) "v$displayVersion($versionCode)" else "v$displayVersion"
     AppGlassDialog(
         title = "发现新版本",
-        summary = "v$versionName($versionCode)已发布，点击“确认”打开模块发布页。",
+        summary = "${versionSummary}已发布，点击“确认”打开模块发布页。",
         show = show,
         onDismissRequest = onDismissRequest,
     ) {
