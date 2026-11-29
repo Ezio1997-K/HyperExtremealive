@@ -1,48 +1,89 @@
 <p align="center">
   <img
     src="app/src/main/res/drawable-nodpi/cover.png"
-    alt="COVER"
+    alt="HyperExtreme Alive"
     width="95%"
     style="height: auto;"
   >
 </p>
 
+<h1 align="center">HyperExtreme Alive</h1>
+
 <p align="center">
-  <img src="https://img.shields.io/github/v/release/22Frederic/HyperExtreme?style=flat" alt="release">
-  <img src="https://img.shields.io/badge/Platform-Android-blue?style=flat&logo=android" alt="platform">
+  <a href="https://github.com/XTG-xtg/HyperExtremealive/releases">
+    <img src="https://img.shields.io/github/v/release/XTG-xtg/HyperExtremealive?style=flat" alt="release">
+  </a>
+  <img src="https://img.shields.io/badge/Platform-Android%20(arm64--v8a)-blue?style=flat&logo=android" alt="platform">
   <img src="https://img.shields.io/badge/minSdk-33-red?style=flat" alt="minSdk">
   <img src="https://img.shields.io/badge/targetSdk-37-green?style=flat" alt="targetSdk">
-  <img src="https://img.shields.io/badge/License-AGPL--3.0-yellow?style=flat" alt="license">
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-AGPL--3.0-yellow?style=flat" alt="license">
+  </a>
 </p>
 
-## 请注意
+## 简介
 
-请勿在未经许可的情况下私自分发模块安装包，分享时，请引导至官方Github或网盘链接。对于使用非官方Github或网盘链接途径下载以及非官方签名的模块安装包造成的任何问题均不受理。
+**HyperExtreme Alive**（包名：`com.xtg.hyperextremealive`）是基于开源项目 [HyperExtreme](https://github.com/22Frederic/HyperExtreme)（1.1 架构）二次开发的 HyperOS 锁屏与动态壁纸美化扩展分支。
 
-## 介绍
+在完整继承上游 HyperExtreme 1.1 底层框架、全新 Miuix 界面与精简作用域体系的基础上，本分支扩展集成了全量 **Alive 照片 / Infinity / Alive 动态** 以及独立引擎驱动的 **Vivo 闪卡 & 液态壁纸** 链路。
 
-HyperExtreme是一款LSPosed美化模块，支持空间壁纸、光栅壁纸、Alive壁纸等功能，部分功能支持免Root运行。
+- **模块发布渠道**：[GitHub Releases](https://github.com/XTG-xtg/HyperExtremealive/releases)
+- **分支维护**：年华虚度（XTG-xtg）— [GitHub](https://github.com/XTG-xtg/HyperExtremealive) / [酷安](https://www.coolapk.com/u/44199044)
 
-**模块发布渠道：[夸克网盘](https://pan.quark.cn/s/387bd3bae835)/[百度网盘](https://pan.baidu.com/s/1YIsIfuvBsZwGOQDm40CAeA?pwd=4eid)/[Github Release](https://github.com/22Frederic/HyperExtreme/releases)**
+---
 
-**作者@Frederic22：[哔哩哔哩](https://space.bilibili.com/204757951)/[酷安](https://www.coolapk.com/u/3268364)/[Github](https://github.com/22Frederic)**
+## 功能特性
 
-## 兼容性
+### 继承自上游 HyperExtreme 1.1
+- **空间壁纸 & 光栅壁纸**：支持空间景深渲染、光栅细线玻璃效果，支持免 Root 系统壁纸服务模式与 LSPosed 模式；
+- **锁屏自定义增强**：锁屏景深支持、强制锁屏元素深浅模式、自定义主页背景与壁纸封面跟随；
+- **全新 Miuix 0.9.5 界面**，兼容 HyperMusicCover 音乐锁屏封面避让。
 
-对于空间壁纸、光栅壁纸：LSPosed模式只在HyperOS4上测试，也只会对HyperOS4适配，**不受理任何HyperOS4以外系统的使用问题**；系统壁纸服务（免Root）模式理论支持到安卓13，但对安卓17之外的安卓版本未测试。
+### 本分支扩展壁纸链路
+- **Alive 照片（6 款样式）**：在上游启航 / 留光基础上扩展明月、门扉、群山、星海 4 款遮罩样式，支持多线程串行 L8 遮罩解码；
+- **Infinity 无限壁纸（20 款全量样式）**：涵盖经典 / Note 8 / Polygon 系列，支持息屏曝光调节、桌面滚动桥与音乐锁屏避让；
+- **Alive 动态壁纸（36 款全量样式）**：涵盖 Cosmic、Bubble、Flyme 视频、SoundViz、Gradient、Stereo 等动态主题；
+- **Vivo 闪卡 & 液态壁纸（独立 `:vivo_wallpaper` 进程）**：
+  - **闪卡壁纸**：5 款原版光效 + 15 种光斑图案 + 4 档蒙版范围；
+  - **液态壁纸**：4 款原版流体/折射样式 + 4 档折射强度 + 锁屏景深前景叠加 + 选区轻点交互防误触双击息屏。
 
-对于Alive壁纸与其他功能：都需要Root与LSPosed，只会对HyperOS4适配，**不受理任何HyperOS4以外系统的使用问题**。
+---
 
-## 使用说明
+## 安装与使用说明
 
-对于需要LSPosed的功能，请先提前勾选并重启所有推荐作用域（初次安装及模块更新时），再使用对应功能。
+1. **首次安装 / 从旧分支升级**：
+   - 本分支使用独立包名 `com.xtg.hyperextremealive`。如曾安装旧版模块（如 `com.frederic22.hyperextreme`），请先在 LSPosed 中取消勾选并卸载旧版，再安装本模块，避免系统属性与壁纸服务冲突。
+2. **LSPosed 作用域配置**：
+   - 勾选以下 4 个推荐作用域即可，**无需勾选系统桌面（`com.miui.home`）**：
+     - `com.android.systemui`
+     - `com.miui.aod`
+     - `com.miui.miwallpaper`
+     - `com.xiaomi.aicr`
+   - 勾选或更新模块后，请重启一次 `com.android.systemui`。
+3. **息屏过渡提示**：
+   - 如需体验 Alive 壁纸从桌面直接熄屏的联动过渡动画，请在系统「息屏与锁屏」中开启息屏显示，并将息屏样式设为「与锁屏一致」（全屏息屏）。
+4. **兼容性说明**：
+   - 需 LSPosed 的壁纸与锁屏功能主要面向 **HyperOS（Android 13+ / arm64-v8a）**；第三方深度魔改 ROM 或同作用域其他模块可能存在冲突，反馈问题前请先排查模块冲突。
+   - 请仅从本仓库 [GitHub Releases](https://github.com/XTG-xtg/HyperExtremealive/releases) 下载安装包并核对 `SHA256SUMS.txt`。
 
-本模块可能对修改较多的HyperOS ROM或修改过的推荐作用域应用不生效甚至导致其他问题。
+---
 
-本模块可能与其他修改相同作用域的LSPosed模块产生冲突，在使用模块出现问题时，请先排查模块冲突。
+## 从源码构建
 
-**目前对HyperMusicCover已初步完成适配。**
+```bash
+# 如需使用自定义发布签名，可参考 keystore.properties.example 创建 keystore.properties
+./gradlew :app:assembleRelease
+```
 
-## 开源代码许可
+---
 
-本项目使用AGPL-3.0许可协议，有关开源代码许可请在模块的关于>第三方许可证查看。
+## 致谢与开源许可
+
+本项目遵循 **[AGPL-3.0](LICENSE)** 开源协议，特此向以下上游原作与开源项目致谢：
+
+- **HyperExtreme**（原作）— [@Frederic22](https://github.com/22Frederic)（[GitHub](https://github.com/22Frederic/HyperExtreme) / [酷安](https://www.coolapk.com/u/3268364) / [哔哩哔哩](https://space.bilibili.com/204757951)）
+- **HyperAlive** — [@AXLES](https://github.com/Askt-clot/HyperAlive)（[酷安](https://www.coolapk.com/u/39588100)）
+- **OpenAlive** — [@下北沢最速傳說](https://github.com/Maga-King/OpenAlive)（[酷安](https://www.coolapk.com/u/24655132)）
+- **FadeCraft 熄屏幻术** — [@7513](https://github.com/Xposed-Modules-Repo/io.github.lubenjian88.fadecraft)
+
+其余依赖库与第三方开源许可清单（miuix、libxposed API、ONNX Runtime、Depth Anything V2 Small、PatchMatch 等）详见模块内 **关于 → 第三方许可证**。
