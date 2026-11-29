@@ -227,6 +227,7 @@ class HookEntry : XposedModule() {
             // （0 延迟信号，见 `Coexist.installModeHooks`）
             Coexist.bindModule(this)
             Coexist.start()
+            com.frederic22.hyperextreme.hook.vivo.VivoCoexistBridge.install(this, loader)
         }
         // ① 认 classloader：MC 的 ProbeReceiver 自己已被 R8 混淆，所以不看名字，
         //    只拿注册时那个实例的 classLoader 去加载 `com.os4.musiccover.Main`，成功即认到人。

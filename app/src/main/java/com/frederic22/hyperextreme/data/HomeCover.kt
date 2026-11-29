@@ -10,6 +10,7 @@ import com.frederic22.hyperextreme.spatial.SpatialDepth
 import com.frederic22.hyperextreme.ui.WallpaperChain
 import com.frederic22.hyperextreme.ui.WallpaperConflict
 import com.frederic22.hyperextreme.ui.WallpaperMode
+import com.frederic22.hyperextreme.vivo.VivoPresetStore
 import com.frederic22.hyperextreme.wallpaper.RasterServiceTarget
 import com.frederic22.hyperextreme.wallpaper.SpatialServiceTarget
 import kotlinx.coroutines.CoroutineScope
@@ -223,6 +224,8 @@ internal object HomeCover {
                     if (v <= 0) return@runCatching null
                     InfinityStyleSpec.coverFile(ctx, v)
                 }
+
+                WallpaperChain.VIVO_FLASH -> VivoPresetStore.activeCoverFile(ctx)
             }
         }.getOrNull()
     }

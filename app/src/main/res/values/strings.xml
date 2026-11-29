@@ -5,4 +5,6 @@
     <string name="spatial_wallpaper_desc">空间壁纸：随手机姿态轻微平移的三维景深壁纸</string>
     <!-- 系统壁纸选择器里显示在「光栅壁纸」下面的说明（2026-11-04）。 -->
     <string name="raster_wallpaper_desc">光栅壁纸：左右转动手机，多张图片依次擦除过渡</string>
+    <!-- 系统壁纸选择器里显示在「闪卡壁纸」下面的说明（Stage 2A）。 -->
+    <string name="vivo_flash_wallpaper_desc">闪卡壁纸：随手机倾斜呈现绚丽全息流光与光斑动效</string>
 </resources>

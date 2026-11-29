@@ -1,0 +1,159 @@
+package com.frederic22.hyperextreme.vivo
+
+import android.content.Context
+import java.io.File
+
+/**
+ * Vivo 闪卡壁纸（Stage 2A）元数据与资源规范。
+ *
+ * 复用旧仓库隔离运行时 `vivo/runtime/` 资产与 5 款官方闪卡光效、15 种光斑图案。
+ */
+object VivoFlashSpec {
+
+    const val FAMILY_LIQUID = 1
+    const val FAMILY_FLASH = 3
+
+    const val DEFAULT_PRESET_ID = "official_flash_default"
+    const val DEFAULT_PATTERN = "d5_pattern_circle"
+
+    const val SENSITIVITY_MIN = -50
+    const val SENSITIVITY_MAX = 50
+
+    data class StyleInfo(
+        val id: Int,
+        val name: String,
+        val previewAsset: String,
+    )
+
+    data class PatternInfo(
+        val id: String,
+        val label: String,
+    )
+
+    val styles: List<StyleInfo> = listOf(
+        StyleInfo(1, "虹彩流光", "vivo/preview/flash-styles/1.png"),
+        StyleInfo(2, "夜空星点", "vivo/preview/flash-styles/2.png"),
+        StyleInfo(3, "斑斓光斑", "vivo/preview/flash-styles/3.png"),
+        StyleInfo(4, "镭射光带", "vivo/preview/flash-styles/4.png"),
+        StyleInfo(5, "放射光束", "vivo/preview/flash-styles/5.png"),
+    )
+
+    val patterns: List<PatternInfo> = listOf(
+        PatternInfo("d5_pattern_circle", "圆形"),
+        PatternInfo("d5_pattern_fire", "火焰"),
+        PatternInfo("d5_pattern_flower", "花朵"),
+        PatternInfo("d5_pattern_heart", "爱心"),
+        PatternInfo("d5_pattern_hexagon", "六边形"),
+        PatternInfo("d5_pattern_leaf", "叶片"),
+        PatternInfo("d5_pattern_light", "光芒"),
+        PatternInfo("d5_pattern_luck", "幸运"),
+        PatternInfo("d5_pattern_music", "音乐"),
+        PatternInfo("d5_pattern_paper-cut", "剪纸"),
+        PatternInfo("d5_pattern_snow", "雪花"),
+        PatternInfo("d5_pattern_star", "星星"),
+        PatternInfo("d5_pattern_thunder", "闪电"),
+        PatternInfo("d5_pattern_water", "水滴"),
+        PatternInfo("d5_pattern_wings", "翅膀"),
+    )
+
+    fun styleName(style: Int): String =
+        styles.firstOrNull { it.id == style }?.name ?: styles.first().name
+
+    fun normalizeStyle(style: Int): Int = style.coerceIn(1, styles.size)
+
+    fun normalizePattern(pattern: String?): String =
+        if (pattern != null && patterns.any { it.id == pattern }) pattern else DEFAULT_PATTERN
+
+    fun formatSensitivity(value: Int): String {
+        val v = value.coerceIn(SENSITIVITY_MIN, SENSITIVITY_MAX)
+        return if (v == 0) "0 · 原版" else if (v > 0) "+$v" else "$v"
+    }
+
+    /** 将内置默认闪卡封面 `vivo/preview/flash.jpg` 解包到缓存文件，供卡片轮播与主页背景同步使用。 */
+    fun defaultCoverFile(ctx: Context): File? = extractPreviewAsset(
+        ctx = ctx,
+        assetPath = "vivo/preview/flash.jpg",
+        cacheName = "flash_default.jpg",
+    )
+
+    /** 将指定样式示意预览图 `vivo/preview/flash-styles/<id>.png` 解包到缓存文件。 */
+    fun stylePreviewFile(ctx: Context, style: Int): File? {
+        val s = normalizeStyle(style)
+        return extractPreviewAsset(
+            ctx = ctx,
+            assetPath = "vivo/preview/flash-styles/$s.png",
+            cacheName = "flash_style_$s.png",
+        )
+    }
+
+    private fun extractPreviewAsset(ctx: Context, assetPath: String, cacheName: String): File? {
+        val dir = File(ctx.applicationContext.cacheDir, "vivo_preview")
+        val target = File(dir, cacheName)
+        if (target.isFile && target.length() > 0L) return target
+        return runCatching {
+            dir.mkdirs()
+            val tmp = File(dir, "$cacheName.tmp")
+            ctx.applicationContext.assets.open(assetPath).use { input ->
+                tmp.outputStream().use { out -> input.copyTo(out) }
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+            target.takeIf { it.isFile && it.length() > 0L }
+        }.getOrNull()
+    }
+}
+
+/** 一条用户可保存 / 编辑 / 应用的闪卡壁纸预设。 */
+data class VivoFlashPreset(
+    val id: String,
+    val style: Int = 1,
+    val pattern: String = VivoFlashSpec.DEFAULT_PATTERN,
+    /** 预设目录内的自选照片文件名；为 null 时使用官方内置闪卡壁纸。 */
+    val photoFile: String? = null,
+    val cropX: Float = 0.5f,
+    val cropY: Float = 0.5f,
+    val cropZoom: Float = 1f,
+    val sensitivity: Int = 0,
+    val wallpaperZoom: Boolean = true,
+    val aodAnimation: Boolean = true,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+) {
+    val badge: String get() = VivoFlashSpec.styleName(style)
+}
+
+/** 跨进程写入 `filesDir/vivo_service_target.json` 的渲染目标快照（主进程写、`:vivo_wallpaper` 读）。 */
+data class VivoServiceTarget(
+    val family: Int = VivoFlashSpec.FAMILY_FLASH,
+    val presetId: String = VivoFlashSpec.DEFAULT_PRESET_ID,
+    val style: Int = 1,
+    val pattern: String = VivoFlashSpec.DEFAULT_PATTERN,
+    /** 绝对路径；为空串时由引擎加载内置官方闪卡壁纸。 */
+    val photoPath: String = "",
+    val cropX: Float = 0.5f,
+    val cropY: Float = 0.5f,
+    val cropZoom: Float = 1f,
+    val sensitivity: Int = 0,
+    val wallpaperZoom: Boolean = true,
+    val aodAnimation: Boolean = true,
+    /** `0f` = 跟随系统原生息屏亮度；`> 0f` = 自定义息屏曝光倍率（0.25..5.0）。 */
+    val aodBrightness: Float = 0f,
+    val stamp: Long = 0L,
+) {
+    fun sameScene(other: VivoServiceTarget?): Boolean {
+        if (other == null) return false
+        return family == other.family &&
+            style == other.style &&
+            pattern == other.pattern &&
+            photoPath == other.photoPath
+    }
+
+    fun sameCrop(other: VivoServiceTarget?): Boolean {
+        if (other == null) return false
+        return kotlin.math.abs(cropX - other.cropX) < 0.0005f &&
+            kotlin.math.abs(cropY - other.cropY) < 0.0005f &&
+            kotlin.math.abs(cropZoom - other.cropZoom) < 0.0005f
+    }
+}

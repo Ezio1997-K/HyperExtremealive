@@ -69,3 +69,14 @@
 # AicrVision 走 binder 直连（`com.xiaomi.aicr`），方法名/接口名都是编译期常量；
 # keep 一份防止 R8 把它整体内联后，某些 classloader 场景下类名解析失败。
 -keep class com.frederic22.hyperextreme.aicr.AicrVision { *; }
+
+# ── 闪卡壁纸独立壁纸服务（Stage 2A）────────────────────────────────────────────
+#
+# VivoWallpaperService 由系统按 manifest 实例化，且内部 FlashEngine 覆写了隐藏框架回调
+# onAmbientModeChanged(boolean, long)，必须显式保留防止 R8 裁剪或混淆。
+# VivoWallpaperSetter 由 Root `app_process` 按全限定类名反射启动，必须保留类名与 main 方法。
+-keep class com.frederic22.hyperextreme.vivo.VivoWallpaperService { *; }
+-keep class com.frederic22.hyperextreme.vivo.VivoWallpaperService$* { *; }
+-keep class com.frederic22.hyperextreme.vivo.VivoWallpaperSetter {
+    public static void main(java.lang.String[]);
+}

@@ -221,6 +221,24 @@
                 android:name="android.service.wallpaper"
                 android:resource="@xml/raster_wallpaper" />
         </service>
+
+        <!--
+          闪卡壁纸独立进程壁纸服务（Stage 2A）：
+          与 `:wallpaper` 及 SystemUI 完全隔离，承载 VivoEngineRuntime 动态加载与 PAG/GL 渲染；
+          不声明 defaultToDeviceProtectedStorage / directBootAware，保持与 filesDir/codeCacheDir 一致。
+        -->
+        <service
+            android:name=".vivo.VivoWallpaperService"
+            android:permission="android.permission.BIND_WALLPAPER"
+            android:exported="true"
+            android:process=":vivo_wallpaper">
+            <intent-filter>
+                <action android:name="android.service.wallpaper.WallpaperService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.wallpaper"
+                android:resource="@xml/vivo_flash_wallpaper" />
+        </service>
     </application>
 
 </manifest>

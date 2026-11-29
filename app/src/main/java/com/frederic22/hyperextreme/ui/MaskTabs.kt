@@ -490,6 +490,11 @@ internal fun FunctionHome(onOpen: (DetailPage) -> Unit) {
             onClick = { onOpen(DetailPage.InfinityWallpaper) },
         )
         AppEntryCard(
+            packageName = MiuiWallpaperPackageName,
+            title = "闪卡壁纸",
+            onClick = { onOpen(DetailPage.VivoFlashWallpaper) },
+        )
+        AppEntryCard(
             packageName = SystemUiPackageName,
             title = "系统界面",
             onClick = { onOpen(DetailPage.SystemUi) },
@@ -629,6 +634,7 @@ private fun RunningWallpaperCard(
         WallpaperChain.ALIVE -> DetailPage.AliveWallpaper
         WallpaperChain.ALIVE_DYNAMIC -> DetailPage.AliveDynamicWallpaper
         WallpaperChain.INFINITY -> DetailPage.InfinityWallpaper
+        WallpaperChain.VIVO_FLASH -> DetailPage.VivoFlashWallpaper
     }
     val summary = when (current.chain) {
         WallpaperChain.SPATIAL, WallpaperChain.RASTER ->

@@ -7,6 +7,8 @@ import com.frederic22.hyperextreme.data.InfinityControl
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.RasterControl
 import com.frederic22.hyperextreme.data.SpatialControl
+import com.frederic22.hyperextreme.vivo.VivoPresetStore
+import com.frederic22.hyperextreme.vivo.VivoWallpaperService
 import com.frederic22.hyperextreme.wallpaper.RasterServiceTarget
 import com.frederic22.hyperextreme.wallpaper.RasterWallpaperService
 import com.frederic22.hyperextreme.wallpaper.SpatialServiceMode
@@ -27,6 +29,7 @@ internal enum class WallpaperChain {
     ALIVE,
     ALIVE_DYNAMIC,
     INFINITY,
+    VIVO_FLASH,
 }
 
 /** 同一条链的两种挂载方式（只有空间 / 光栅有；视差只有 hook 一条）。 */
@@ -49,6 +52,7 @@ internal data class RunningWallpaper(
             WallpaperChain.ALIVE -> "Alive壁纸"
             WallpaperChain.ALIVE_DYNAMIC -> "Alive动态壁纸"
             WallpaperChain.INFINITY -> "Infinity壁纸"
+            WallpaperChain.VIVO_FLASH -> "闪卡壁纸"
         }
 }
 
@@ -120,6 +124,12 @@ internal object WallpaperConflict {
         // Infinity 只有 HOOK 一条链（独立 SystemUI GLES30 渲染器）。
         if (prefs.infinityActiveVariant > 0) {
             out.add(RunningWallpaper(WallpaperChain.INFINITY, WallpaperMode.HOOK))
+        }
+        // 闪卡壁纸走独立 `:vivo_wallpaper` 系统壁纸服务。
+        if (SpatialServiceMode.isRunning(ctx, VivoWallpaperService::class.java) &&
+            VivoPresetStore.isFlashTarget(ctx)
+        ) {
+            out.add(RunningWallpaper(WallpaperChain.VIVO_FLASH, WallpaperMode.SERVICE))
         }
         return out
     }
@@ -193,6 +203,9 @@ internal object WallpaperConflict {
             WallpaperChain.ALIVE -> AliveControl.disable(ctx, null)
             WallpaperChain.ALIVE_DYNAMIC -> AliveDynamicControl.disable(ctx, null)
             WallpaperChain.INFINITY -> InfinityControl.disable(ctx, null)
+            WallpaperChain.VIVO_FLASH -> withContext(Dispatchers.IO) {
+                SpatialServiceMode.disable(ctx) { VivoPresetStore.clearServiceTarget(it) }
+            }
         }
     }
 
@@ -205,6 +218,7 @@ internal object WallpaperConflict {
             WallpaperChain.ALIVE -> "Alive壁纸"
             WallpaperChain.ALIVE_DYNAMIC -> "Alive动态壁纸"
             WallpaperChain.INFINITY -> "Infinity壁纸"
+            WallpaperChain.VIVO_FLASH -> "闪卡壁纸"
         }
         return "当前${other.label}已生效，应用${selfLabel}需先关闭"
     }
