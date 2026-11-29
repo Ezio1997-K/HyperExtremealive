@@ -81,9 +81,9 @@
 
 本项目遵循 **[AGPL-3.0](LICENSE)** 开源协议，特此向以下上游原作与开源项目致谢：
 
-- **HyperExtreme**（原作）— [@Frederic22](https://github.com/22Frederic)（[GitHub](https://github.com/22Frederic/HyperExtreme) / [酷安](https://www.coolapk.com/u/3268364) / [哔哩哔哩](https://space.bilibili.com/204757951)）
-- **HyperAlive** — [@AXLES](https://github.com/Askt-clot/HyperAlive)（[酷安](https://www.coolapk.com/u/39588100)）
-- **OpenAlive** — [@下北沢最速傳說](https://github.com/Maga-King/OpenAlive)（[酷安](https://www.coolapk.com/u/24655132)）
-- **FadeCraft 熄屏幻术** — [@7513](https://github.com/Xposed-Modules-Repo/io.github.lubenjian88.fadecraft)
+- **HyperExtreme**（原作）— @Frederic22（[GitHub](https://github.com/22Frederic/HyperExtreme) / [酷安](https://www.coolapk.com/u/3268364) / [哔哩哔哩](https://space.bilibili.com/204757951)）
+- **HyperAlive** — @AXLES（开源地址：https://github.com/Askt-clot/HyperAlive / [酷安](https://www.coolapk.com/u/39588100)）
+- **OpenAlive** — @下北沢最速傳說（[GitHub](https://github.com/Maga-King/OpenAlive) / [酷安](https://www.coolapk.com/u/24655132)）
+- **FadeCraft 熄屏幻术** — @7513（[GitHub](https://github.com/Xposed-Modules-Repo/io.github.lubenjian88.fadecraft)）
 
 其余依赖库与第三方开源许可清单（miuix、libxposed API、ONNX Runtime、Depth Anything V2 Small、PatchMatch 等）详见模块内 **关于 → 第三方许可证**。
