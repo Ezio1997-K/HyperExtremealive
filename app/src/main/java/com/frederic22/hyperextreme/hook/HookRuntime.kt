@@ -338,93 +338,40 @@ internal object HookRuntime {
      */
     private var remotePreferences: android.content.SharedPreferences? = null
 
-    /** 兜底通道：把模块 `shared_prefs/<name>.xml` 原文读回来（[XposedInterface.openRemoteFile]）。 */
-    private var remotePreferencesText: (() -> String?)? = null
-
-    /**
-     * `openRemoteFile("shared_prefs/...")` 熔断标记：
-     * 新版 LSPosed 拒绝含目录分隔符 `/` 的路径并抛 `RemoteException: Invalid path`，
-     * 命中一次后立即熔断禁用，杜绝 250ms 轮询高频空打失败 Binder 与刷爆 logcat，
-     * 后续直接降级由 `getRemotePreferences` / provider 通道读取。
-     */
-    @Volatile
-    private var remotePrefsFileDisabled = false
-
     fun bindRemotePreferences(preferences: android.content.SharedPreferences?) {
         remotePreferences = preferences
     }
 
-    fun bindRemotePreferencesFile(reader: () -> String?) {
-        remotePreferencesText = reader
-        remotePrefsFileDisabled = false
-    }
-
-    private fun readRemotePrefsXml(): String? {
-        if (remotePrefsFileDisabled) return null
-        val reader = remotePreferencesText ?: return null
-        return try {
-            reader.invoke()
-        } catch (t: Throwable) {
-            val chain = generateSequence(t) { it.cause }.toList()
-            val msg = chain.mapNotNull { it.message }.joinToString(" | ")
-            val shouldTrip = msg.contains("Invalid path", ignoreCase = true) ||
-                chain.any {
-                    it is IllegalArgumentException ||
-                        it is SecurityException ||
-                        it is android.os.RemoteException
-                }
-            if (shouldTrip) {
-                remotePrefsFileDisabled = true
-                log("远程偏好文件通道已熔断（框架拒绝该路径：$msg），改由 getRemotePreferences 通道读取")
-            }
-            null
-        }
-    }
-
     /**
-     * 读「解除景深遮挡限制」—— 远程偏好优先，读不到再**直接读 prefs 文件**（两条都不需要 Context）。
+     * 读「解除景深遮挡限制」—— 只走 `getRemotePreferences`（不需要 Context）。
      *
-     * 为什么要两条：`getRemotePreferences` 是框架通道，但**绑定时机**很关键
-     * （HyperChanger 是在 `onPackageReady` 里现取的，我们一开始放在 `onModuleLoaded`，
-     * 一旦那时拿到的是 null，SystemUI 里又没有可靠的 Context 兜底 ⇒ 整个功能静默失效）。
-     * 文件那条用 `openRemoteFile("shared_prefs/<name>.xml")`，不依赖 SharedPreferences 实现。
+     * ⚠ 2026-11-28 删掉了原来的第二条通道「读 `shared_prefs/mask_swap.xml` 原文」：
+     * libxposed 的 `openRemoteFile(name)` 只接受**共享数据目录下的纯文件名**（不得含路径分隔符），
+     * 我们传的 `shared_prefs/xxx.xml` 每次都被框架判 `Invalid path` 抛 RemoteException ——
+     * 那条路从未读到过内容，却在 SystemUI 里持续刷 `JavaBinder` 的 E 日志。
      */
     fun occlusionRemovedRemote(): Boolean {
-        // 两条通道**取或**：任一条说"开着"就算开着。某条通道读不到/过期只会返回 false，
-        // 不会把另一条的好消息盖掉（开关关着时两条都是 false，语义仍然正确）。
-        remotePreferences?.let { prefs ->
-            runCatching { prefs.getBoolean(MaskPrefs.KEY_DEPTH_OCCLUSION, false) }
-                .getOrDefault(false)
-                .let { if (it) return true }
-        }
-        val xml = readRemotePrefsXml() ?: return false
-        return Regex("name=\"${MaskPrefs.KEY_DEPTH_OCCLUSION}\"\\s+value=\"true\"")
-            .containsMatchIn(xml)
+        val prefs = remotePreferences ?: return false
+        return runCatching { prefs.getBoolean(MaskPrefs.KEY_DEPTH_OCCLUSION, false) }
+            .getOrDefault(false)
     }
 
     /**
-     * 通用远程偏好读取（**int**）：框架通道优先，读不到再读 prefs 文件原文；都没有返回 null。
+     * 通用远程偏好读取（**int**）：只走 `getRemotePreferences`，读不到返回 null。
      *
-     * 与 [occlusionRemovedRemote] 同一套两条通道。给「强制锁屏元素深浅模式」当
-     * "hook 点拿不到 Context 时"的兜底 —— 那条链的主通道是 provider（见 `LockScreenTone`），
-     * 这里只是免得某个覆盖点在极端情况下静默失效。
+     * 给「强制锁屏元素深浅模式」当"hook 点拿不到 Context 时"的兜底 —— 那条链的主通道是
+     * provider（见 `LockScreenTone`），这里只是免得某个覆盖点在极端情况下静默失效。
      */
-    fun remoteInt(key: String): Int? {
-        remotePreferences?.let { prefs ->
-            runCatching { if (prefs.contains(key)) prefs.getInt(key, 0) else null }
-                .getOrNull()
-                ?.let { return it }
-        }
-        val xml = readRemotePrefsXml() ?: return null
-        return Regex("name=\"$key\"\\s+value=\"(-?\\d+)\"").find(xml)?.groupValues?.get(1)?.toIntOrNull()
+    fun remoteInt(key: String): Int? = remotePreferences?.let { prefs ->
+        runCatching { if (prefs.contains(key)) prefs.getInt(key, 0) else null }.getOrNull()
     }
 
-    /** 通用远程偏好读取（**boolean**）。
+    /** 通用远程偏好读取（**boolean**），只走 `getRemotePreferences`。
      *
-     * ⚠ 2026-10-21 修正：改成 **prefs 文件原文优先**。原因：`getRemotePreferences` 是框架缓存，
-     * App 刚改完开关它仍可能返回旧值（实测：开关已 true，miwallpaper 侧仍读到 false，
-     * 「视差效果覆盖桌面」完全不生效）。文件原文是实时的，框架通道只作兜底。
-     * 300ms 缓存：`updateKeyguardWallpaperRatio` 这类每帧调用不会反复读文件，
+     * ⚠ 2026-11-28：原来那条「prefs 文件原文优先」已删 —— 框架 `openRemoteFile` 的入参不接受
+     * `shared_prefs/` 前缀，每次调用都被判 `Invalid path`。剩下这条是框架缓存，App 刚改完开关
+     * 时可能仍读到旧值；**需要实时的场景一律走系统属性**（`debug.*`）。
+     * 300ms 缓存：`updateKeyguardWallpaperRatio` 这类每帧调用不会反复读，
      * 开关切换最多 300ms 后生效（用户无感）。
      */
     fun remoteBoolean(key: String): Boolean? {
@@ -437,28 +384,13 @@ internal object HookRuntime {
         return value
     }
 
-    /** 通用远程偏好读取（**String**）。文件原文优先（同 [remoteBoolean] 的理由），框架通道兜底。 */
-    fun remoteString(key: String): String? {
-        val xml = readRemotePrefsXml()
-        if (xml != null) {
-            Regex("name=\"$key\"\\s+value=\"([^\"]*)\"").find(xml)?.groupValues?.get(1)?.let { return it }
-        }
-        return remotePreferences?.let { prefs ->
-            runCatching { if (prefs.contains(key)) prefs.getString(key, null) else null }.getOrNull()
-        }
+    /** 通用远程偏好读取（**String**），只走 `getRemotePreferences`。 */
+    fun remoteString(key: String): String? = remotePreferences?.let { prefs ->
+        runCatching { if (prefs.contains(key)) prefs.getString(key, null) else null }.getOrNull()
     }
 
-    private fun readRemoteBoolean(key: String): Boolean? {
-        readRemotePrefsXml()?.let { xml ->
-            Regex("name=\"$key\"\\s+value=\"(true|false)\"")
-                .find(xml)?.groupValues?.get(1)?.let { return it.toBoolean() }
-        }
-        remotePreferences?.let { prefs ->
-            runCatching { if (prefs.contains(key)) prefs.getBoolean(key, false) else null }
-                .getOrNull()
-                ?.let { return it }
-        }
-        return null
+    private fun readRemoteBoolean(key: String): Boolean? = remotePreferences?.let { prefs ->
+        runCatching { if (prefs.contains(key)) prefs.getBoolean(key, false) else null }.getOrNull()
     }
 
     /** 读系统属性（`android.os.SystemProperties` 是 @hide，反射取）。读不到返回空串。 */
@@ -470,9 +402,6 @@ internal object HookRuntime {
     /** [remoteBoolean] 的短缓存（key → 时间戳 + 值）。 */
     private val boolCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Boolean?>>()
     private const val REMOTE_BOOL_CACHE_MS = 300L
-
-    /** 诊断用：把 prefs 文件原文整段读出来（读不到返回 null）。 */
-    fun remotePrefsTextOrNull(): String? = readRemotePrefsXml()
 
     private var unlockAt = 0L
     private var unlockValue = false
@@ -1402,30 +1331,10 @@ internal object HookRuntime {
         }.onFailure { error -> log("回写景深状态失败：$error") }
     }
 
-    /**
-     * 读「探测请求号」：远程偏好 + prefs 文件原文两条取**较大值**。
-     *
-     * 为什么还要读文件原文：`getRemotePreferences` 拿到的句柄可能停在旧快照上，而 App 是刚
-     * `commit()` 的新值；`openRemoteFile` 读原文永远是实时的（和景深开关那套是同一个思路）。
-     */
-    private fun probeTokenRemote(): Long {
-        var token = 0L
-        remotePreferences?.let { prefs ->
-            runCatching { prefs.getLong(MaskPrefs.KEY_PROBE_TOKEN, 0L) }
-                .getOrDefault(0L)
-                .let { if (it > token) token = it }
-        }
-        val xml = readRemotePrefsXml()
-        if (!xml.isNullOrEmpty()) {
-            Regex("name=\"${MaskPrefs.KEY_PROBE_TOKEN}\"\\s+value=\"(\\d+)\"")
-                .find(xml)
-                ?.groupValues
-                ?.getOrNull(1)
-                ?.toLongOrNull()
-                ?.let { if (it > token) token = it }
-        }
-        return token
-    }
+    /** 读「探测请求号」：只走 `getRemotePreferences`，读不到返回 0。 */
+    private fun probeTokenRemote(): Long = remotePreferences?.let { prefs ->
+        runCatching { prefs.getLong(MaskPrefs.KEY_PROBE_TOKEN, 0L) }.getOrDefault(0L)
+    } ?: 0L
 
     /**
      * 把抓到的壁纸尺寸回写给模块，带上**空间标记**。

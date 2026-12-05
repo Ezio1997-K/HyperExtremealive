@@ -52,6 +52,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.frederic22.hyperextreme.ui.icons.ChevronForwardIcon
 import com.frederic22.hyperextreme.ui.nav.NavBarBottomGap
 import com.frederic22.hyperextreme.vivo.VivoLiquidSpec
 import com.frederic22.hyperextreme.vivo.VivoMaskCanvas
@@ -65,8 +66,6 @@ import top.yukonga.miuix.kmp.basic.DropdownArrowEndAction
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.glass.GlassBottomSheet
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.ChevronForward
 import top.yukonga.miuix.kmp.squircle.squircleClip
 import top.yukonga.miuix.kmp.theme.LocalDismissState
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -190,7 +189,7 @@ internal fun VivoMaskNavRow(
             modifier = Modifier.weight(1f),
         )
         Image(
-            imageVector = MiuixIcons.ChevronForward,
+            imageVector = ChevronForwardIcon,
             contentDescription = null,
             colorFilter = ColorFilter.tint(tint),
             modifier = Modifier.size(16.dp),

@@ -298,6 +298,7 @@ internal fun MaskDetailScreen(page: DetailPage, onClose: () -> Unit) {
                     DetailPage.VivoFlashWallpaper -> "闪卡壁纸"
                     DetailPage.VivoLiquidWallpaper -> "液态壁纸"
                     DetailPage.SystemUi -> "系统界面"
+                    DetailPage.LogoAdjust -> "设置"
                     DetailPage.Licenses -> "第三方许可证"
                 },
                 onBack = onClose,
@@ -377,6 +378,7 @@ internal fun MaskDetailScreen(page: DetailPage, onClose: () -> Unit) {
                     DetailPage.VivoFlashWallpaper -> VivoFlashWallpaperDetail(state)
                     DetailPage.VivoLiquidWallpaper -> VivoLiquidWallpaperDetail(state)
                     DetailPage.SystemUi -> SystemUiDetail(state)
+                    DetailPage.LogoAdjust -> LogoAdjustDetail(state)
                     DetailPage.Licenses -> LicensesDetail()
                 }
             }
