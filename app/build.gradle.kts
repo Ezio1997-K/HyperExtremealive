@@ -36,8 +36,8 @@ android {
         applicationId = "com.xtg.hyperextremealive"
         minSdk = 33
         targetSdk = 37
-        versionCode = 1102007
-        versionName = "1.1-beta2-alive.1"
+        versionCode = 1200001
+        versionName = "1.2"
 
         ndk {
             abiFilters += "arm64-v8a"
