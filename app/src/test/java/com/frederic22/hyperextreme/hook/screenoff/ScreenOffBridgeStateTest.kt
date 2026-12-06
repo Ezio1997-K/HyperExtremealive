@@ -463,14 +463,13 @@ class ScreenOffBridgeStateTest {
         assertEquals(1, earlyFires.get())
 
         // 4. Full AOD vs non-full AOD + conservative null fallback on Settings read failure
-        assertFalse(SpatialAod.isNonFullAodWake(Display.STATE_DOZE_SUSPEND, fullAodSettingOn = true, suppressFullAod = false))
+        assertFalse(SpatialAod.isNonFullAodWake(Display.STATE_DOZE_SUSPEND, fullAodSettingOn = true))
         assertFalse(
-            "Settings read failure (null) when not STATE_OFF / not suppressed must fall back to native exit",
-            SpatialAod.isNonFullAodWake(Display.STATE_DOZE_SUSPEND, fullAodSettingOn = null, suppressFullAod = false),
+            "Settings read failure (null) when not STATE_OFF must fall back to native exit",
+            SpatialAod.isNonFullAodWake(Display.STATE_DOZE_SUSPEND, fullAodSettingOn = null),
         )
-        assertTrue(SpatialAod.isNonFullAodWake(Display.STATE_OFF, fullAodSettingOn = null, suppressFullAod = false))
-        assertTrue(SpatialAod.isNonFullAodWake(Display.STATE_DOZE_SUSPEND, fullAodSettingOn = false, suppressFullAod = false))
-        assertTrue(SpatialAod.isNonFullAodWake(Display.STATE_DOZE_SUSPEND, fullAodSettingOn = true, suppressFullAod = true))
+        assertTrue(SpatialAod.isNonFullAodWake(Display.STATE_OFF, fullAodSettingOn = null))
+        assertTrue(SpatialAod.isNonFullAodWake(Display.STATE_DOZE_SUSPEND, fullAodSettingOn = false))
 
         coord.onEnterAod()
         assertFalse(coord.onScreenOn(isNonFullAodOrDisplayOff = false))
@@ -491,9 +490,9 @@ class ScreenOffBridgeStateTest {
     }
 
     @Test
-    fun compatDynamicWallpaperSplitsExclusionAndNormalAodSuppression() {
+    fun compatDynamicWallpaperSplitsExclusionAndPowerKeyGate() {
         // Default config: compatDynamicWallpaper is OFF (skipWhenAliveActive == true)
-        val defaultCfg = ScreenOffConfig(enabled = true, showAodClock = false)
+        val defaultCfg = ScreenOffConfig(enabled = true)
         assertFalse(defaultCfg.compatDynamicWallpaper)
         assertFalse(
             "Default non-compat mode must block ScreenOff when Alive is active",
@@ -502,10 +501,6 @@ class ScreenOffBridgeStateTest {
         assertTrue(
             "Default non-compat mode allows ScreenOff when no dynamic wallpaper is active",
             ScreenOffBridge.isEffectAllowedForConfig(defaultCfg, isPowerSaveMode = false, musicCoverOn = false, activeDynamicChain = null),
-        )
-        assertTrue(
-            "Non-compat mode with showAodClock=false still suppresses normal AOD for static wallpapers",
-            ScreenOffBridge.shouldSuppressNormalAodForConfig(defaultCfg, effectAllowed = true, activeDynamicChain = null),
         )
 
         // Compat mode ON: encodes/decodes cleanly and allows Alive / AliveDynamic / Infinity
@@ -521,10 +516,6 @@ class ScreenOffBridgeStateTest {
                 activeDynamicChain = chain,
             )
             assertTrue("Compat mode must allow ScreenOff alongside $chain", allowed)
-            assertFalse(
-                "Compat mode must NEVER suppress normal AOD (STATE_DOZE_SUSPEND) while $chain is active",
-                ScreenOffBridge.shouldSuppressNormalAodForConfig(compatCfg, effectAllowed = allowed, activeDynamicChain = chain),
-            )
         }
 
         // LPM and music cover still block ScreenOff even in compat mode
@@ -540,6 +531,86 @@ class ScreenOffBridgeStateTest {
         assertFalse(ScreenOffPrefs.shouldEnablePowerKeyTakeover(defaultCfg, hasConflictingDynamicWallpaper = true))
         assertTrue(ScreenOffPrefs.shouldEnablePowerKeyTakeover(defaultCfg, hasConflictingDynamicWallpaper = false))
         assertTrue(ScreenOffPrefs.shouldEnablePowerKeyTakeover(compatCfg, hasConflictingDynamicWallpaper = true))
+    }
+
+    @Test
+    fun postSleepDismissPolicyHandlesOffNormalFullAodAndSettingsError() {
+        // 1. 关 AOD (doze_always_on = 0)：无论静态还是动态壁纸均在 ACTION_SCREEN_OFF / STATE_OFF 立即硬撤
+        val offStatic = ScreenOffBridge.resolvePostSleepDismissPolicy(
+            dozeAlwaysOn = false,
+            fullScreenAodOn = false,
+            activeCompatChain = null,
+        )
+        assertEquals(PostSleepDismissMode.IMMEDIATE_ON_SCREEN_OFF, offStatic.mode)
+        assertEquals(0L, offStatic.coverDelayMs)
+        assertFalse(offStatic.allowEarlyFinishHook)
+
+        val offDynamic = ScreenOffBridge.resolvePostSleepDismissPolicy(
+            dozeAlwaysOn = false,
+            fullScreenAodOn = true,
+            activeCompatChain = "Alive",
+        )
+        assertEquals(PostSleepDismissMode.IMMEDIATE_ON_SCREEN_OFF, offDynamic.mode)
+
+        // 2. 普通 AOD (doze_always_on = 1, full_screen_aod_on = 0)：
+        //    静态 / Infinity / AliveDynamic 进 DOZE 立即 220ms 淡出；Alive 照片遮盖 350ms 且支持早期收口
+        val normalStatic = ScreenOffBridge.resolvePostSleepDismissPolicy(
+            dozeAlwaysOn = true,
+            fullScreenAodOn = false,
+            activeCompatChain = null,
+        )
+        assertEquals(PostSleepDismissMode.WAIT_DOZE_THEN_FADE, normalStatic.mode)
+        assertEquals(0L, normalStatic.coverDelayMs)
+        assertFalse(normalStatic.allowEarlyFinishHook)
+
+        val normalInf = ScreenOffBridge.resolvePostSleepDismissPolicy(
+            dozeAlwaysOn = true,
+            fullScreenAodOn = false,
+            activeCompatChain = "Infinity",
+        )
+        assertEquals(PostSleepDismissMode.WAIT_DOZE_THEN_FADE, normalInf.mode)
+        assertEquals(0L, normalInf.coverDelayMs)
+
+        val normalAlive = ScreenOffBridge.resolvePostSleepDismissPolicy(
+            dozeAlwaysOn = true,
+            fullScreenAodOn = false,
+            activeCompatChain = "Alive",
+        )
+        assertEquals(PostSleepDismissMode.WAIT_DOZE_THEN_FADE, normalAlive.mode)
+        assertEquals(350L, normalAlive.coverDelayMs)
+        assertTrue(normalAlive.allowEarlyFinishHook)
+
+        // 3. 全屏 AOD (doze_always_on = 1, full_screen_aod_on = 1)：
+        //    静态与动态壁纸统一等待 DOZE 并至少遮盖 900ms。提前收口不得打断这段遮盖。
+        for (chain in listOf(null, "Alive", "AliveDynamic", "Infinity")) {
+            val fullPolicy = ScreenOffBridge.resolvePostSleepDismissPolicy(
+                dozeAlwaysOn = true,
+                fullScreenAodOn = true,
+                activeCompatChain = chain,
+            )
+            assertEquals(PostSleepDismissMode.WAIT_DOZE_THEN_FADE, fullPolicy.mode)
+            assertEquals(900L, fullPolicy.coverDelayMs)
+            assertTrue(fullPolicy.allowEarlyFinishHook)
+        }
+
+        // 4. Settings 读取异常 (dozeAlwaysOn == null)：保守走 WAIT_DOZE_THEN_FADE + 超时保险丝，不盲目硬撤闪屏
+        val errStatic = ScreenOffBridge.resolvePostSleepDismissPolicy(
+            dozeAlwaysOn = null,
+            fullScreenAodOn = null,
+            activeCompatChain = null,
+        )
+        assertEquals(PostSleepDismissMode.WAIT_DOZE_THEN_FADE, errStatic.mode)
+        assertEquals(0L, errStatic.coverDelayMs)
+        assertFalse(errStatic.allowEarlyFinishHook)
+
+        val errAlive = ScreenOffBridge.resolvePostSleepDismissPolicy(
+            dozeAlwaysOn = null,
+            fullScreenAodOn = null,
+            activeCompatChain = "Alive",
+        )
+        assertEquals(PostSleepDismissMode.WAIT_DOZE_THEN_FADE, errAlive.mode)
+        assertEquals(350L, errAlive.coverDelayMs)
+        assertTrue(errAlive.allowEarlyFinishHook)
     }
 
     @Test
@@ -691,5 +762,35 @@ class ScreenOffBridgeStateTest {
         assertTrue("Failure after 15s window must log again", throttle.shouldLog(25_000L))
         throttle.reset()
         assertTrue("Reset after success allows immediate logging if needed again", throttle.shouldLog(25_100L))
+    }
+
+    @Test
+    fun waitDozeHoldTrackerDismissesSilentlyOnStableStateOffAndResetsOnBounce() {
+        // Case 1: Transient STATE_OFF (< 700ms) followed by STATE_DOZE -> enters smooth DOZE fade
+        val normalAod = WaitDozeHoldTracker(holdStartUptimeMs = 1000L, stableOffThresholdMs = 700L, maxHoldMs = 2200L)
+        assertEquals(WaitDozeHoldAction.KEEP_WAITING, normalAod.evaluate(Display.STATE_ON, 1060L))
+        assertEquals(WaitDozeHoldAction.KEEP_WAITING, normalAod.evaluate(Display.STATE_OFF, 1100L))
+        assertEquals(WaitDozeHoldAction.KEEP_WAITING, normalAod.evaluate(Display.STATE_OFF, 1450L))
+        assertEquals(WaitDozeHoldAction.ENTER_DOZE_FADE, normalAod.evaluate(Display.STATE_DOZE, 1500L))
+
+        // Case 2: Pocket proximity / tap-to-show AOD stays continuously in STATE_OFF >= 700ms -> early silent dismiss
+        val pocketOff = WaitDozeHoldTracker(holdStartUptimeMs = 2000L, stableOffThresholdMs = 700L, maxHoldMs = 2200L)
+        assertEquals(WaitDozeHoldAction.KEEP_WAITING, pocketOff.evaluate(Display.STATE_OFF, 2060L))
+        assertEquals(WaitDozeHoldAction.KEEP_WAITING, pocketOff.evaluate(Display.STATE_OFF, 2759L))
+        assertEquals(WaitDozeHoldAction.SILENT_DISMISS_STABLE_OFF, pocketOff.evaluate(Display.STATE_OFF, 2760L))
+
+        // Case 3: STATE_OFF interrupted by STATE_ON / null resets continuous counter
+        val bounce = WaitDozeHoldTracker(holdStartUptimeMs = 3000L, stableOffThresholdMs = 700L, maxHoldMs = 2200L)
+        assertEquals(WaitDozeHoldAction.KEEP_WAITING, bounce.evaluate(Display.STATE_OFF, 3100L))
+        assertEquals(WaitDozeHoldAction.KEEP_WAITING, bounce.evaluate(Display.STATE_OFF, 3600L))
+        assertEquals(WaitDozeHoldAction.KEEP_WAITING, bounce.evaluate(Display.STATE_ON, 3650L))
+        assertEquals(WaitDozeHoldAction.KEEP_WAITING, bounce.evaluate(Display.STATE_OFF, 3700L))
+        assertEquals(WaitDozeHoldAction.KEEP_WAITING, bounce.evaluate(Display.STATE_OFF, 4399L))
+        assertEquals(WaitDozeHoldAction.SILENT_DISMISS_STABLE_OFF, bounce.evaluate(Display.STATE_OFF, 4400L))
+
+        // Case 4: Never enters DOZE or stable STATE_OFF -> falls back to TIMEOUT_FADE at 2200ms
+        val stuckOn = WaitDozeHoldTracker(holdStartUptimeMs = 5000L, stableOffThresholdMs = 700L, maxHoldMs = 2200L)
+        assertEquals(WaitDozeHoldAction.KEEP_WAITING, stuckOn.evaluate(Display.STATE_ON, 7199L))
+        assertEquals(WaitDozeHoldAction.TIMEOUT_FADE, stuckOn.evaluate(Display.STATE_ON, 7200L))
     }
 }

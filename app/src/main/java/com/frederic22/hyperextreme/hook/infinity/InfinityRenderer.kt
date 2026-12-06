@@ -29,6 +29,7 @@ import com.frederic22.hyperextreme.data.InfinityFlag
 import com.frederic22.hyperextreme.data.InfinityStyleSpec
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.hook.Coexist
+import com.frederic22.hyperextreme.hook.ForegroundGate
 import com.frederic22.hyperextreme.hook.HookRuntime
 import com.frederic22.hyperextreme.hook.KeyguardContentGate
 import com.frederic22.hyperextreme.hook.SpatialForegroundHider
@@ -57,6 +58,8 @@ internal object InfinityRenderer {
     private const val MAX_MOUNT_RETRIES = 24
     private const val MAX_GYRO_UNREG_RETRIES = 5
     private const val GYRO_UNREG_RETRY_MS = 200L
+    private const val MAX_RESIZE_RETRIES = 4
+    private const val RESIZE_RETRY_DELAY_MS = 250L
     private const val UNLOCK_LATCH_MS = 800L
     private const val MUSIC_FADE_MS = 150L
     private const val AOD_BOOST_DELAY_MS = 550L
@@ -78,6 +81,11 @@ internal object InfinityRenderer {
     @Volatile private var musicYielded = false
     @Volatile private var aodActive = false
     @Volatile private var aodBrightnessConfig = 0f
+    private var fgPaused = false
+    private var pendingDisplayResize = false
+    private var resizeRetryTask: Runnable? = null
+    private var resizeRetryAttempts = 0
+    private var fgListener: ((Int) -> Unit)? = null
 
     private var appCtx: Context? = null
     private var screenW = 0
@@ -226,6 +234,8 @@ internal object InfinityRenderer {
         mountAttached = false
         aodActive = false
         musicYielded = false
+        fgPaused = ForegroundGate.zone == ForegroundGate.APP
+        pendingDisplayResize = false
         cancelMusicFade()
         currentLockAlpha = 1f
         currentDeskAlpha = 1f
@@ -282,6 +292,7 @@ internal object InfinityRenderer {
         // 五、注册广播、显示尺寸变化与音乐共存监听（挂载若需重试，灭屏与关闭仍可第一时间打断）
         watchScreen(appCtx!!)
         watchDisplay(appCtx!!)
+        hookForegroundGate()
         if (!musicListenerInstalled) {
             musicListenerInstalled = true
             Coexist.addListener { handler?.post { onMusicChanged() } }
@@ -631,6 +642,7 @@ internal object InfinityRenderer {
 
     private fun enterAodInternal(reason: String) {
         aodActive = true
+        fgPaused = false
         sceneMode = 0
         unlockLatchUntil = 0L
         enteredAodAtMs = SystemClock.elapsedRealtime()
@@ -669,6 +681,7 @@ internal object InfinityRenderer {
             return
         }
         aodActive = false
+        if (next == 1) fgPaused = false
         enteredAodAtMs = 0L
         val changed = next != sceneMode
         sceneMode = next
@@ -767,6 +780,7 @@ internal object InfinityRenderer {
         try {
             if (runningVariant <= 0) return@FrameCallback
             val m = motion ?: return@FrameCallback
+            if (fgPaused && sceneMode == 2 && !aodActive) return@FrameCallback
             if (musicYielded && sceneMode != 2 && musicFadeTick == null) return@FrameCallback
 
             if (sceneMode == 2 && gestureEnabled && !aodActive) {
@@ -799,6 +813,7 @@ internal object InfinityRenderer {
 
     private fun scheduleFrame() {
         if (framePosted || runningVariant <= 0) return
+        if (fgPaused && sceneMode == 2 && !aodActive) return
         val c = choreographer ?: return
         framePosted = true
         c.postFrameCallback(frameCallback)
@@ -923,7 +938,7 @@ internal object InfinityRenderer {
     }
 
     private fun updateInputPoll() {
-        val shouldPoll = runningVariant > 0 && gestureEnabled && sceneMode == 2 && !aodActive && screenOn()
+        val shouldPoll = runningVariant > 0 && !fgPaused && gestureEnabled && sceneMode == 2 && !aodActive && screenOn()
         if (!shouldPoll) {
             stopInputPoll()
             return
@@ -932,7 +947,7 @@ internal object InfinityRenderer {
         val h = handler ?: return
         val task = object : Runnable {
             override fun run() {
-                if (runningVariant <= 0 || !gestureEnabled || sceneMode != 2 || aodActive || !screenOn()) {
+                if (runningVariant <= 0 || fgPaused || !gestureEnabled || sceneMode != 2 || aodActive || !screenOn()) {
                     inputPollTask = null
                     return
                 }
@@ -952,11 +967,58 @@ internal object InfinityRenderer {
         inputPollTask = null
     }
 
+    // ───────────────────────────── 前台三态闸门 ─────────────────────────────
+
+    private fun hookForegroundGate() {
+        if (fgListener != null) return
+        val listener: (Int) -> Unit = { _ ->
+            handler?.post { onForegroundZone(ForegroundGate.zone) }
+        }
+        fgListener = listener
+        ForegroundGate.addListener(listener)
+        // 注册后立刻在 GL Handler 上按最新分区对账一次，避免启动与注册窗口漏掉切态
+        handler?.post { onForegroundZone(ForegroundGate.zone) }
+    }
+
+    private fun unhookForegroundGate() {
+        val listener = fgListener ?: return
+        fgListener = null
+        ForegroundGate.removeListener(listener)
+    }
+
+    private fun onForegroundZone(zone: Int) {
+        if (runningVariant <= 0) return
+        val wantPause = zone == ForegroundGate.APP
+        if (wantPause == fgPaused) return
+        fgPaused = wantPause
+        if (wantPause) {
+            cancelResizeRetry()
+            unregisterGyro()
+            stopInputPoll()
+            if (sceneMode == 2 && !aodActive) {
+                framePosted = false
+                choreographer?.removeFrameCallback(frameCallback)
+            }
+            HookRuntime.log("$TAG 前台切入应用 → 暂停陀螺仪、输入轮询与后台排帧")
+        } else {
+            HookRuntime.log("$TAG 前台回到桌面/锁屏（zone=$zone）→ 恢复交互")
+            if (pendingDisplayResize) {
+                if (checkDisplaySizeChanged()) {
+                    pendingDisplayResize = false
+                }
+            }
+            syncInputBaseline()
+            updateGyro()
+            updateInputPoll()
+            if (motion?.active() == true || dirty) scheduleFrame()
+        }
+    }
+
     // ───────────────────────────── 陀螺仪（严格启停与有界注销重试）─────────────────────────────
 
     private val gyroListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
-            if (runningVariant <= 0 || !gyroEnabled || aodActive || sceneMode == 0) return
+            if (runningVariant <= 0 || fgPaused || !gyroEnabled || aodActive || sceneMode == 0) return
             val m = motion ?: return
             val vals = event.values
             if (vals.size < 2) return
@@ -970,6 +1032,7 @@ internal object InfinityRenderer {
 
     private fun updateGyro() {
         val want = runningVariant > 0 &&
+            !(fgPaused && sceneMode == 2 && !aodActive) &&
             gyroEnabled &&
             !aodActive &&
             sceneMode != 0 &&
@@ -1101,7 +1164,11 @@ internal object InfinityRenderer {
             override fun onDisplayRemoved(displayId: Int) = Unit
             override fun onDisplayChanged(displayId: Int) {
                 if (displayId == Display.DEFAULT_DISPLAY && runningVariant > 0) {
-                    checkDisplaySizeChanged()
+                    if (fgPaused && sceneMode == 2 && !aodActive) {
+                        pendingDisplayResize = true
+                    } else {
+                        checkDisplaySizeChanged()
+                    }
                 }
             }
         }
@@ -1119,25 +1186,68 @@ internal object InfinityRenderer {
         displayManager = null
     }
 
-    private fun checkDisplaySizeChanged() {
-        if (runningVariant <= 0) return
+    private fun cancelResizeRetry() {
+        resizeRetryTask?.let { handler?.removeCallbacks(it) }
+        resizeRetryTask = null
+        resizeRetryAttempts = 0
+    }
+
+    private fun scheduleResizeRetry() {
+        if (runningVariant <= 0 || (fgPaused && sceneMode == 2 && !aodActive)) return
+        if (resizeRetryAttempts >= MAX_RESIZE_RETRIES) {
+            HookRuntime.log("$TAG 显示尺寸重建重试耗尽（$MAX_RESIZE_RETRIES 次），保留待同步标志")
+            return
+        }
+        val h = handler ?: return
+        resizeRetryTask?.let { h.removeCallbacks(it) }
+        resizeRetryAttempts++
+        val task = Runnable {
+            resizeRetryTask = null
+            if (runningVariant <= 0) return@Runnable
+            if (checkDisplaySizeChanged()) {
+                pendingDisplayResize = false
+            }
+        }
+        resizeRetryTask = task
+        h.postDelayed(task, RESIZE_RETRY_DELAY_MS)
+    }
+
+    private fun checkDisplaySizeChanged(): Boolean {
+        if (runningVariant <= 0) return false
+        if (fgPaused && sceneMode == 2 && !aodActive) {
+            pendingDisplayResize = true
+            return false
+        }
         val metrics = Resources.getSystem().displayMetrics
         val w = metrics.widthPixels.coerceAtLeast(1)
         val h = metrics.heightPixels.coerceAtLeast(1)
         if (w != screenW || h != screenH) {
-            resizeInternal(w, h)
+            val ok = resizeInternal(w, h)
+            if (ok) {
+                cancelResizeRetry()
+                pendingDisplayResize = false
+            } else {
+                pendingDisplayResize = true
+                scheduleResizeRetry()
+            }
+            return ok
         }
+        cancelResizeRetry()
+        return true
     }
 
-    private fun resizeInternal(newW: Int, newH: Int) {
-        val d = display ?: return
-        val c = context ?: return
-        val cfg = eglConfig ?: return
-        val ctx = appCtx ?: return
-        if (mounts.isEmpty() || runningVariant <= 0) return
-        val assets = openModuleAssets(ctx) ?: return
+    private fun resizeInternal(newW: Int, newH: Int): Boolean {
+        val d = display ?: return false
+        val c = context ?: return false
+        val cfg = eglConfig ?: return false
+        val ctx = appCtx ?: return false
+        if (mounts.isEmpty() || runningVariant <= 0) return false
+        val assets = openModuleAssets(ctx) ?: return false
 
-        runCatching {
+        val oldW = screenW
+        val oldH = screenH
+        val stagedSurfaces = ArrayList<Pair<Surface, EGLSurface>>(mounts.size)
+        return runCatching {
             val txClass = Class.forName("android.view.SurfaceControl\$Transaction", false, javaClass.classLoader)
             val tx = txClass.getConstructor().newInstance()
             val setBufSize = txClass.getMethod(
@@ -1152,23 +1262,33 @@ internal object InfinityRenderer {
             txClass.getMethod("apply").invoke(tx)
 
             EGL14.eglMakeCurrent(d, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            // 先销毁旧窗口面后再批量创建新面；若中途任一失败则立刻清理本轮已创建的新资源
             for (m in mounts) {
                 m.eglSurface?.let { es -> runCatching { EGL14.eglDestroySurface(d, es) } }
                 m.eglSurface = null
                 runCatching { m.surface.release() }
+            }
+            for (m in mounts) {
                 val newSurf = Surface(m.sc)
-                m.surface = newSurf
                 val newEs = EGL14.eglCreateWindowSurface(
                     d, cfg, newSurf, intArrayOf(EGL14.EGL_NONE), 0,
                 )
-                check(newEs != null && newEs != EGL14.EGL_NO_SURFACE) { "resize eglCreateWindowSurface 失败" }
-                m.eglSurface = newEs
+                if (newEs == null || newEs == EGL14.EGL_NO_SURFACE) {
+                    runCatching { newSurf.release() }
+                    error("resize eglCreateWindowSurface 失败")
+                }
+                stagedSurfaces.add(newSurf to newEs)
+            }
+            for (i in mounts.indices) {
+                mounts[i].surface = stagedSurfaces[i].first
+                mounts[i].eglSurface = stagedSurfaces[i].second
             }
             val firstEs = mounts[0].eglSurface!!
             check(EGL14.eglMakeCurrent(d, firstEs, firstEs, c)) { "resize eglMakeCurrent 失败" }
 
+            val newScene = InfinityGlScene.create(assets, runningVariant, newW, newH)
             scene?.close()
-            scene = InfinityGlScene.create(assets, runningVariant, newW, newH)
+            scene = newScene
             screenW = newW
             screenH = newH
             if (aodBrightnessConfig > 0.01f) {
@@ -1180,9 +1300,23 @@ internal object InfinityRenderer {
             drawMounts(both = true)
             scheduleFrame()
             HookRuntime.log("$TAG 显示尺寸变化 → 重建窗口缓冲、场景与曝光管线 ${newW}×${newH}")
+            true
         }.onFailure { err ->
+            // 部分失败时回收本轮尚未提交或已失配的新资源，保留待同步标志交由有界重试恢复
+            runCatching {
+                EGL14.eglMakeCurrent(d, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            }
+            for ((surf, es) in stagedSurfaces) {
+                runCatching { EGL14.eglDestroySurface(d, es) }
+                runCatching { surf.release() }
+            }
+            for (m in mounts) {
+                m.eglSurface = null
+            }
+            screenW = oldW
+            screenH = oldH
             HookRuntime.log("$TAG 显示尺寸重建失败（${newW}×${newH}）：${err.message}")
-        }
+        }.getOrDefault(false)
     }
 
     private fun screenOn(): Boolean = runCatching {
@@ -1278,15 +1412,19 @@ internal object InfinityRenderer {
                 HookRuntime.log("$TAG 挂载失败（locked=${m.locked}）：${it.message}")
             }
         }
-        runCatching { txClass.getMethod("apply").invoke(tx) }
+        check(kept.isNotEmpty()) { "全部目标挂载失败" }
+        try {
+            txClass.getMethod("apply").invoke(tx)
+        } catch (t: Throwable) {
+            throw IllegalStateException("SurfaceControl Transaction.apply 失败：${t.message}", t)
+        }
 
-        if (kept.size != mounts.size && kept.isNotEmpty()) {
+        if (kept.size != mounts.size) {
             val drop = mounts.filter { it !in kept }
             destroyDroppedMounts(drop)
             mounts.clear()
             mounts.addAll(kept)
         }
-        check(kept.isNotEmpty()) { "全部目标挂载失败" }
         attachedLeashSig = (lockLeash ?: deskLeash)?.toString()?.substringBefore("/@")
         mountAttached = true
     }
@@ -1401,6 +1539,8 @@ internal object InfinityRenderer {
         mountAttached = false
         aodActive = false
         musicYielded = false
+        fgPaused = false
+        pendingDisplayResize = false
         aodBrightnessConfig = 0f
         enteredAodAtMs = 0L
         currentLockAlpha = 1f
@@ -1411,6 +1551,8 @@ internal object InfinityRenderer {
         choreographer?.removeFrameCallback(frameCallback)
         cancelMusicFade()
         cancelMountRetry()
+        cancelResizeRetry()
+        unhookForegroundGate()
         stopInputPoll()
         unregisterGyro()
         unregisterDisplay()

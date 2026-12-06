@@ -33,11 +33,36 @@ class PowerKeyScreenOffHookTest {
         @Suppress("unused")
         fun powerPress(eventTime: Long, count: Int, displayId: Int) = Unit
 
-        @Suppress("unused")
-        fun sleepDefaultDisplayFromPowerButton(eventTime: Long, flags: Int) = Unit
+        @Suppress("unused", "FunctionOnlyReturningConstant")
+        fun sleepDefaultDisplayFromPowerButton(eventTime: Long, flags: Int): Boolean = false
 
         @Suppress("unused")
         fun startedGoingToSleep(displayGroupId: Int, why: Int) = Unit
+    }
+
+    private class FakePwmVoidSleepPlusBooleanOuter {
+        @Suppress("unused")
+        fun powerPress(eventTime: Long, count: Int, displayId: Int) = Unit
+
+        @Suppress("unused")
+        fun goToSleep(eventTime: Long, reason: Int, flags: Int) = Unit
+
+        @Suppress("unused", "FunctionOnlyReturningConstant")
+        fun sleepDefaultDisplayFromPowerButton(eventTime: Long, flags: Int): Boolean = false
+
+        @Suppress("unused")
+        fun startedGoingToSleep(displayGroupId: Int, why: Int) = Unit
+    }
+
+    private class FakePwmApi33SingleStartedSleep {
+        @Suppress("unused")
+        fun powerPress(eventTime: Long, count: Int, beganFromNonInteractive: Boolean) = Unit
+
+        @Suppress("unused")
+        fun goToSleep(eventTime: Long, reason: Int, flags: Int) = Unit
+
+        @Suppress("unused")
+        fun startedGoingToSleep(reason: Int) = Unit
     }
 
     private class FakePwmIncompleteNoSleep {
@@ -70,8 +95,22 @@ class PowerKeyScreenOffHookTest {
         assertEquals("sleepDefaultDisplay", spec33.sleepMethods[0].method.name)
 
         val specPb = PowerKeySignatureResolver.resolve(FakePwmFromPowerButton::class.java)
-        assertTrue(specPb.isComplete())
-        assertEquals(SleepSignatureKind.TIME_FLAGS_POWER_BUTTON, specPb.sleepMethods[0].kind)
+        assertFalse(
+            "boolean sleepDefaultDisplayFromPowerButton must not be taken over",
+            specPb.isComplete(),
+        )
+        assertTrue(specPb.sleepMethods.isEmpty())
+
+        val specMixed = PowerKeySignatureResolver.resolve(FakePwmVoidSleepPlusBooleanOuter::class.java)
+        assertTrue(specMixed.isComplete())
+        assertEquals(1, specMixed.sleepMethods.size)
+        assertEquals("goToSleep", specMixed.sleepMethods[0].method.name)
+        assertEquals(Void.TYPE, specMixed.sleepMethods[0].method.returnType)
+
+        val spec33Single = PowerKeySignatureResolver.resolve(FakePwmApi33SingleStartedSleep::class.java)
+        assertTrue(spec33Single.isComplete())
+        assertEquals(1, spec33Single.startedGoingToSleepMethods.size)
+        assertEquals(1, spec33Single.startedGoingToSleepMethods[0].parameterCount)
 
         assertFalse(PowerKeySignatureResolver.resolve(FakePwmIncompleteNoSleep::class.java).isComplete())
         assertFalse(PowerKeySignatureResolver.resolve(FakePwmIncompleteNoStartedSleep::class.java).isComplete())
@@ -268,5 +307,66 @@ class PowerKeyScreenOffHookTest {
 
         // Subsequent short press when idle is NOT consumed as cancel
         assertFalse(sm.tryCancelPendingOnShortPowerPress(count = 1))
+    }
+
+    @Test
+    fun secondaryDisplayPowerPressAndDisplayGroupSleepAreIgnored() {
+        // API 34-37 powerPress(eventTime, count, displayId): only DEFAULT_DISPLAY (0) is eligible
+        assertTrue(PowerKeyScreenOffHook.isDefaultDisplayPowerPress(0))
+        // API 33 powerPress(eventTime, count, beganFromNonInteractive): Boolean 3rd arg is eligible
+        assertTrue(PowerKeyScreenOffHook.isDefaultDisplayPowerPress(false))
+        assertTrue(PowerKeyScreenOffHook.isDefaultDisplayPowerPress(true))
+        assertTrue(PowerKeyScreenOffHook.isDefaultDisplayPowerPress(null))
+        // Secondary / rear / external displays must be bypassed
+        assertFalse(PowerKeyScreenOffHook.isDefaultDisplayPowerPress(1))
+        assertFalse(PowerKeyScreenOffHook.isDefaultDisplayPowerPress(2))
+        assertFalse(PowerKeyScreenOffHook.isDefaultDisplayPowerPress(-1))
+
+        // API 33 startedGoingToSleep(int reason): global completion, reason=4 is not a display group filter
+        assertTrue(PowerKeyScreenOffHook.isDefaultDisplayGroupSleep(paramCount = 1, firstArg = 4))
+        assertTrue(PowerKeyScreenOffHook.isDefaultDisplayGroupSleep(paramCount = 1, firstArg = 0))
+
+        // startedGoingToSleep(displayGroupId, why): only DEFAULT_DISPLAY_GROUP (0) cancels main watchdogs
+        assertTrue(PowerKeyScreenOffHook.isDefaultDisplayGroupSleep(0))
+        assertTrue(PowerKeyScreenOffHook.isDefaultDisplayGroupSleep(null))
+        assertFalse(PowerKeyScreenOffHook.isDefaultDisplayGroupSleep(1))
+        assertFalse(PowerKeyScreenOffHook.isDefaultDisplayGroupSleep(2))
+        assertFalse(PowerKeyScreenOffHook.isDefaultDisplayGroupSleep(-1))
+
+        // End-to-end guard check: a secondary display group sleep event must NOT clear main handoff
+        var finalCancelled = false
+        val sm = PowerKeyHandoffStateMachine(
+            isEnabled = { true },
+            nowUptimeMs = { 9000L },
+            scheduleWatchdog = { _, _, isFinal, _ ->
+                if (isFinal) {
+                    { finalCancelled = true }
+                } else {
+                    {}
+                }
+            },
+            dispatchSleepToSystemUi = { _, _, _ -> true },
+            dispatchCancelToSystemUi = {},
+            executeFallbackSleep = { _, _ -> },
+        )
+        val entered = sm.enterShortPowerPress(1)
+        assertTrue(sm.onGoToSleepIntercept(9000L, PowerKeyBridgeProtocol.GO_TO_SLEEP_REASON_POWER_BUTTON, 0))
+        sm.exitShortPowerPress(entered)
+        sm.onSystemUiAck(1L, accepted = true, animDurationMs = 1000L)
+        assertTrue(sm.isAwaitingFinalSleep())
+
+        // Simulate startedGoingToSleep(displayGroupId = 1): guard rejects -> state machine stays armed
+        if (PowerKeyScreenOffHook.isDefaultDisplayGroupSleep(1)) {
+            sm.onStartedGoingToSleep()
+        }
+        assertFalse(finalCancelled)
+        assertTrue(sm.isAwaitingFinalSleep())
+
+        // Simulate startedGoingToSleep(displayGroupId = 0): guard passes -> final watchdog cancelled
+        if (PowerKeyScreenOffHook.isDefaultDisplayGroupSleep(0)) {
+            sm.onStartedGoingToSleep()
+        }
+        assertTrue(finalCancelled)
+        assertFalse(sm.hasPendingHandoff())
     }
 }

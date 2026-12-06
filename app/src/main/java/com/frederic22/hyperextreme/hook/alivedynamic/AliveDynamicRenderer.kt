@@ -26,6 +26,7 @@ import com.frederic22.hyperextreme.BuildConfig
 import com.frederic22.hyperextreme.data.AliveDynamicFlag
 import com.frederic22.hyperextreme.data.AliveDynamicStyleSpec
 import com.frederic22.hyperextreme.hook.Coexist
+import com.frederic22.hyperextreme.hook.ForegroundGate
 import com.frederic22.hyperextreme.hook.HookRuntime
 import com.frederic22.hyperextreme.hook.KeyguardContentGate
 import com.frederic22.hyperextreme.hook.SpatialForegroundHider
@@ -72,9 +73,12 @@ internal object AliveDynamicRenderer {
     private var choreographer: Choreographer? = null
 
     @Volatile private var runningVariant = 0
+    @Volatile private var mountAttached = false
     @Volatile private var musicYielded = false
     @Volatile private var aodActive = false
     @Volatile private var aodBrightnessConfig = 0f
+    private var fgPaused = false
+    private var fgListener: ((Int) -> Unit)? = null
 
     private var appCtx: Context? = null
     private var screenW = 0
@@ -133,6 +137,8 @@ internal object AliveDynamicRenderer {
     }
 
     fun isRunning(): Boolean = runningVariant > 0
+
+    fun isMountAttached(): Boolean = mountAttached
 
     fun isMusicYielded(): Boolean = musicYielded
 
@@ -208,8 +214,10 @@ internal object AliveDynamicRenderer {
         keepLockMode = keepLock
         continuousMode = continuous
         aodBrightnessConfig = if (aodBrightness > 0.01f) aodBrightness else 0f
+        mountAttached = false
         aodActive = false
         musicYielded = false
+        fgPaused = ForegroundGate.zone == ForegroundGate.APP
         gyroIdleSuppressed = false
         cancelMusicFade()
         currentLockAlpha = 1f
@@ -281,6 +289,7 @@ internal object AliveDynamicRenderer {
         drawMounts(both = true)
 
         watchScreen(appCtx!!)
+        hookForegroundGate()
         if (!musicListenerInstalled) {
             musicListenerInstalled = true
             Coexist.addListener { handler?.post { onMusicChanged() } }
@@ -375,16 +384,55 @@ internal object AliveDynamicRenderer {
         }
     }
 
-    /** 统一驱动视频硬解器与 3D 立体陀螺仪可见态：灭屏/AOD/MC 让路/静止到期立即停用释放，唤醒/交互恢复。 */
+    /** 统一驱动视频硬解器与 3D 立体陀螺仪可见态：灭屏/AOD/MC 让路/前台切入应用/静止到期立即停用释放，唤醒/交互恢复。 */
     private fun syncSceneVisibility(clearGyroIdle: Boolean = false) {
         if (clearGyroIdle) gyroIdleSuppressed = false
+        val fgAppPaused = fgPaused && sceneMode == 2 && !aodActive
         val visible = runningVariant > 0 &&
+            !fgAppPaused &&
             screenOn() &&
             !aodActive &&
             sceneMode != 0 &&
             !(musicYielded && sceneMode != 2)
         scene?.setVisible(visible)
         syncGyroSensor(visible && !gyroIdleSuppressed && scene?.needsGyroscope() == true)
+    }
+
+    private fun hookForegroundGate() {
+        if (fgListener != null) return
+        val listener: (Int) -> Unit = { _ ->
+            handler?.post { onForegroundZone(ForegroundGate.zone) }
+        }
+        fgListener = listener
+        ForegroundGate.addListener(listener)
+        // 注册后立刻按最新分区在 GL Handler 上对账一次，避免启动与注册窗口漏掉切态
+        handler?.post { onForegroundZone(ForegroundGate.zone) }
+    }
+
+    private fun unhookForegroundGate() {
+        val listener = fgListener ?: return
+        fgListener = null
+        ForegroundGate.removeListener(listener)
+    }
+
+    private fun onForegroundZone(zone: Int) {
+        if (runningVariant <= 0) return
+        val wantPause = zone == ForegroundGate.APP
+        if (wantPause == fgPaused) return
+        fgPaused = wantPause
+        if (wantPause) {
+            syncSceneVisibility()
+            if (sceneMode == 2 && !aodActive) {
+                framePosted = false
+                choreographer?.removeFrameCallback(frameCallback)
+            }
+            HookRuntime.log("$TAG 前台切入应用 → 暂停渲染/视频硬解/陀螺仪")
+        } else {
+            HookRuntime.log("$TAG 前台回到桌面/锁屏（zone=$zone）→ 恢复渲染")
+            dirty = true
+            syncSceneVisibility(clearGyroIdle = true)
+            if (shouldKeepDrawing() || dirty) scheduleFrame()
+        }
     }
 
     private fun syncGyroSensor(enable: Boolean) {
@@ -661,6 +709,7 @@ internal object AliveDynamicRenderer {
 
     private fun enterAodInternal(reason: String) {
         aodActive = true
+        fgPaused = false
         sceneMode = 0
         unlockLatchUntil = 0L
         enteredAodAtMs = SystemClock.elapsedRealtime()
@@ -699,6 +748,7 @@ internal object AliveDynamicRenderer {
             return
         }
         aodActive = false
+        if (next == 1) fgPaused = false
         enteredAodAtMs = 0L
         val changed = next != sceneMode
         sceneMode = next
@@ -777,7 +827,8 @@ internal object AliveDynamicRenderer {
 
     private fun shouldKeepDrawing(): Boolean {
         val s = scene ?: return false
-        val effectiveContinuous = continuousMode && sceneMode != 0 && !aodActive && screenOn()
+        if (fgPaused && sceneMode == 2 && !aodActive) return false
+        val effectiveContinuous = continuousMode && !fgPaused && sceneMode != 0 && !aodActive && screenOn()
         return s.active(effectiveContinuous) || computeAodExposure().second
     }
 
@@ -788,9 +839,10 @@ internal object AliveDynamicRenderer {
         try {
             if (runningVariant <= 0) return@FrameCallback
             val s = scene ?: return@FrameCallback
+            if (fgPaused && sceneMode == 2 && !aodActive) return@FrameCallback
             if (musicYielded && sceneMode != 2 && musicFadeTick == null) return@FrameCallback
 
-            val effectiveContinuous = continuousMode && sceneMode != 0 && !aodActive && screenOn()
+            val effectiveContinuous = continuousMode && !fgPaused && sceneMode != 0 && !aodActive && screenOn()
             s.advance(frameTimeNanos, effectiveContinuous)
 
             val (exposure, expRamping) = computeAodExposure()
@@ -815,6 +867,7 @@ internal object AliveDynamicRenderer {
 
     private fun scheduleFrame() {
         if (framePosted || runningVariant <= 0) return
+        if (fgPaused && sceneMode == 2 && !aodActive) return
         val c = choreographer ?: return
         framePosted = true
         c.postFrameCallback(frameCallback)
@@ -944,6 +997,7 @@ internal object AliveDynamicRenderer {
             if (attempt > 0) HookRuntime.log("$TAG 挂载重试成功（第 ${attempt + 1} 次）")
             onAttachedReady(startedAt)
         } catch (e: IllegalStateException) {
+            mountAttached = false
             val nextAttempt = attempt + 1
             if (nextAttempt >= MAX_MOUNT_RETRIES) {
                 HookRuntime.log("$TAG 挂载重试耗尽（$MAX_MOUNT_RETRIES 次）：${e.message}")
@@ -961,6 +1015,7 @@ internal object AliveDynamicRenderer {
             mountRetryTask = task
             h.postDelayed(task, MOUNT_RETRY_DELAY_MS)
         } catch (t: Throwable) {
+            mountAttached = false
             HookRuntime.log("$TAG 挂载异常：${t.javaClass.simpleName}: ${t.message}")
             if (initial) stopInternal("挂载异常")
         }
@@ -1002,16 +1057,21 @@ internal object AliveDynamicRenderer {
                 HookRuntime.log("$TAG 挂载失败（locked=${m.locked}）：${it.message}")
             }
         }
-        runCatching { txClass.getMethod("apply").invoke(tx) }
+        check(kept.isNotEmpty()) { "全部目标挂载失败" }
+        try {
+            txClass.getMethod("apply").invoke(tx)
+        } catch (t: Throwable) {
+            throw IllegalStateException("SurfaceControl Transaction.apply 失败：${t.message}", t)
+        }
 
-        if (kept.size != mounts.size && kept.isNotEmpty()) {
+        if (kept.size != mounts.size) {
             val drop = mounts.filter { it !in kept }
             destroyDroppedMounts(drop)
             mounts.clear()
             mounts.addAll(kept)
         }
-        check(kept.isNotEmpty()) { "全部目标挂载失败" }
         attachedLeashSig = (lockLeash ?: deskLeash)?.toString()?.substringBefore("/@")
+        mountAttached = true
     }
 
     private fun removeSurfaceControl(sc: android.view.SurfaceControl) {
@@ -1116,8 +1176,10 @@ internal object AliveDynamicRenderer {
     private fun stopInternal(reason: String) {
         val had = runningVariant > 0
         runningVariant = 0
+        mountAttached = false
         aodActive = false
         musicYielded = false
+        fgPaused = false
         aodBrightnessConfig = 0f
         enteredAodAtMs = 0L
         currentLockAlpha = 1f
@@ -1128,6 +1190,7 @@ internal object AliveDynamicRenderer {
         choreographer?.removeFrameCallback(frameCallback)
         cancelMusicFade()
         cancelMountRetry()
+        unhookForegroundGate()
         syncGyroSensor(false)
         unregisterScreen()
         runCatching { AliveDynamicFlag.pushRendering(false) }

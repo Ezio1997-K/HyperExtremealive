@@ -1,13 +1,19 @@
 package com.frederic22.hyperextreme.hook
 
+import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import com.frederic22.hyperextreme.data.AliveDynamicFlag
 import com.frederic22.hyperextreme.data.AliveFlag
 import com.frederic22.hyperextreme.data.InfinityFlag
+import com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer
+import com.frederic22.hyperextreme.hook.infinity.InfinityRenderer
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
+import java.util.WeakHashMap
 
 /**
  * **让 AOD 透出壁纸**（v1.22.80，2026-11-10）。
@@ -77,13 +83,28 @@ internal object AliveAodHost {
     /** `0xFF000000` —— 系统给 AOD 涂的那个不透明纯黑。 */
     private const val BLACK = -0x1000000
 
-    /** 属性读取缓存：hook 都是低频调用，1s 足够。 */
-    private const val CACHE_MS = 1000L
+    /** 属性读取短缓存：运行态直读渲染器 volatile 位，仅在未运行兜底查属性时生效。 */
+    private const val CACHE_MS = 250L
 
     @Volatile private var aliveAt = 0L
     @Volatile private var aliveValue = false
 
+    private val bgLock = Any()
+    /** 已挂载的 AOD 宿主集合：仅在离窗时移除，隐藏还原背景时不移除宿主，确保复用实例持续受控。 */
+    private val attachedHosts = WeakHashMap<View, Boolean>()
+    /** 待恢复的原始背景集合：隐藏/离窗/失权恢复后清空对应条目。 */
+    private val savedBackgrounds = WeakHashMap<View, Drawable?>()
+    @Volatile private var attachedCount = 0
+    @Volatile private var trackedCount = 0
+    @Volatile private var coexistListenerInstalled = false
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+    /** 重入守卫：本类主动置透明或还原原背景时放行，避免被自身 hook 拦截或二次记录。 */
+    private val inSelfUpdate = ThreadLocal<Boolean>()
+
     private val logged = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    fun hasTrackedViews(): Boolean = attachedCount > 0 || trackedCount > 0
 
     /**
      * 在 **SystemUI** 进程里安装（AOD 的类由插件 classloader 加载，见类注释）。
@@ -97,52 +118,217 @@ internal object AliveAodHost {
         }
         var count = 0
 
-        // 1. 背景色：把系统涂的黑改判成透明（五处调用点一次覆盖）。
+        // 1. 背景色：把系统涂的黑改判成透明（五处调用点一次覆盖），同时记录原始黑底供失权/退场后恢复。
         count += hook(module, view, "setBackgroundColor", Int::class.javaPrimitiveType) { chain ->
+            if (inSelfUpdate.get() == true) return@hook chain.proceed()
             val target = chain.getThisObject()
             if (!isAodRoot(target)) return@hook chain.proceed()
+            val aodView = target as View
             val color = chain.getArgs().firstOrNull() as? Int
             if (!isAlive()) {
-                note("setBackgroundColor(${hex(color)}) 透传（Alive 未生效）")
+                forgetTracked(aodView)
+                note("setBackgroundColor(${hex(color)}) 透传（动态壁纸未生效或音乐让路）")
                 return@hook chain.proceed()
             }
             if (color != BLACK) return@hook chain.proceed()
+            recordOriginalBackground(aodView, ColorDrawable(BLACK))
             note("setBackgroundColor(黑) -> 透明")
-            chain.proceed(arrayOf<Any?>(0))
+            applyTransparent(aodView)
+            null
         }
 
-        // 2. 背景 Drawable：布局里若声明了不透明底，同样不能要。
+        // 2. 背景 Drawable：布局里若声明了不透明底，记录原 Drawable 后再跳过。
         for (name in listOf("setBackground", "setBackgroundDrawable")) {
             count += hook(module, view, name, Drawable::class.java) { chain ->
-                if (!isAlive() || !isAodRoot(chain.getThisObject())) return@hook chain.proceed()
-                note("$name(Drawable) -> 跳过")
+                if (inSelfUpdate.get() == true) return@hook chain.proceed()
+                val target = chain.getThisObject()
+                if (!isAodRoot(target)) return@hook chain.proceed()
+                val aodView = target as View
+                val drawable = chain.getArgs().firstOrNull() as? Drawable
+                if (!isAlive()) {
+                    forgetTracked(aodView)
+                    return@hook chain.proceed()
+                }
+                if (isTransparentDrawable(drawable)) return@hook chain.proceed()
+                recordOriginalBackground(aodView, drawable)
+                note("$name(Drawable) -> 跳过并存档原背景")
                 null
             }
         }
         count += hook(module, view, "setBackgroundResource", Int::class.javaPrimitiveType) { chain ->
-            if (!isAlive() || !isAodRoot(chain.getThisObject())) return@hook chain.proceed()
-            note("setBackgroundResource -> 跳过")
+            if (inSelfUpdate.get() == true) return@hook chain.proceed()
+            val target = chain.getThisObject()
+            if (!isAodRoot(target)) return@hook chain.proceed()
+            val aodView = target as View
+            val resId = chain.getArgs().firstOrNull() as? Int ?: 0
+            if (!isAlive()) {
+                forgetTracked(aodView)
+                return@hook chain.proceed()
+            }
+            if (resId == 0) return@hook chain.proceed()
+            val original = runCatching { aodView.context?.getDrawable(resId) }.getOrNull()
+            recordOriginalBackground(aodView, original)
+            note("setBackgroundResource -> 跳过并存档原背景")
             null
         }
 
-        HookRuntime.log("$TAG 已挂 $count 个 hook（SystemUI 进程，Alive 生效时才动手）")
+        if (!coexistListenerInstalled) {
+            coexistListenerInstalled = true
+            Coexist.addListener { onOwnershipChanged() }
+        }
+
+        HookRuntime.log("$TAG 已挂 $count 个 hook（SystemUI 进程，动态壁纸生效且非音乐让路时才接管并可还原）")
         return count > 0
+    }
+
+    /**
+     * 音乐封面所有权变化时（`Coexist.musicCoverOn`）在主线程主动通知当前已挂载宿主：
+     * - 失权时立刻安全交还原始背景；
+     * - 重获所有权且宿主可见时重新置为新的透明 `ColorDrawable`。
+     */
+    private fun onOwnershipChanged() {
+        if (!hasTrackedViews()) return
+        mainHandler.post {
+            val hosts: List<View> = synchronized(bgLock) { attachedHosts.keys.toList() }
+            if (hosts.isEmpty()) return@post
+            val alive = isAlive()
+            for (v in hosts) {
+                if (!alive) {
+                    restoreOriginalBackground(v, "音乐封面让路交还")
+                } else if (v.isAttachedToWindow && v.visibility == View.VISIBLE) {
+                    val currentBg = v.background
+                    if (!isTransparentDrawable(currentBg)) {
+                        recordOriginalBackground(v, currentBg)
+                    }
+                    applyTransparent(v)
+                }
+            }
+        }
     }
 
     /**
      * AOD 宿主 View 入窗 —— 由 `HookEntry` 里那条 `View#onAttachedToWindow` 探针分支调用
      * （那里已经用 `AodClockProbe.isCandidate` 认出 AOD 宿主了）。
      *
-     * 这里做两件事：打一条诊断（背景到底是不是纯黑 / 到底是不是它盖的），以及在 Alive 生效时置空。
+     * 生效时先存档原始背景再置透明；若已失权（关闭动态壁纸或音乐让路），则立即还原原背景。
      */
     fun onAodViewAttached(view: View) {
         if (!isAodRoot(view)) return
+        registerAttachedHost(view)
+        val alive = isAlive()
         note(
             "AODView 入窗：class=${view.javaClass.name} bg=${describe(view.background)} " +
-                "visibility=${view.visibility} alive=${isAlive()}",
+                "visibility=${view.visibility} alive=$alive",
         )
-        if (!isAlive()) return
-        view.setBackgroundColor(0)
+        if (alive) {
+            val currentBg = view.background
+            if (!isTransparentDrawable(currentBg)) {
+                recordOriginalBackground(view, currentBg)
+            }
+            applyTransparent(view)
+        } else {
+            restoreOriginalBackground(view, "入窗失权")
+        }
+    }
+
+    /**
+     * AOD 宿主 View 可见性变化 —— 由 `HookEntry` 里共享的 `View#onVisibilityChanged` 路由调用。
+     * 仅在宿主隐藏（`visibility != View.VISIBLE`）后才恢复原背景（保留宿主挂载登记），避免唤醒过渡期提前写黑引发黑闪；
+     * 宿主重新变为可见时，按最新所有权决定保持原背景还是置透明。
+     */
+    fun onAodViewVisibilityChanged(view: View?, visibility: Int) {
+        if (view == null || !hasTrackedViews() || !isAodRoot(view)) return
+        if (visibility != View.VISIBLE) {
+            if (!isAlive()) {
+                restoreOriginalBackground(view, "隐藏失权")
+            }
+        } else {
+            if (isAlive()) {
+                val currentBg = view.background
+                if (!isTransparentDrawable(currentBg)) {
+                    recordOriginalBackground(view, currentBg)
+                }
+                applyTransparent(view)
+            } else {
+                restoreOriginalBackground(view, "可见失权")
+            }
+        }
+    }
+
+    /**
+     * AOD 宿主 View 离窗 —— 由 `HookEntry` 里共享的 `View#onDetachedFromWindow` 路由调用。
+     * 宿主已经脱离窗口，安全还原原始背景并移除宿主登记（零黑闪风险）；下次入窗若仍拥有控制权会重新置透明。
+     */
+    fun onAodViewDetached(view: View?) {
+        if (view == null || !hasTrackedViews() || !isAodRoot(view)) return
+        unregisterAttachedHost(view)
+        restoreOriginalBackground(view, "离窗安全还原")
+    }
+
+    private fun isTransparentDrawable(bg: Drawable?): Boolean =
+        bg == null || (bg is ColorDrawable && bg.color == 0)
+
+    private fun registerAttachedHost(view: View) {
+        synchronized(bgLock) {
+            attachedHosts[view] = true
+            attachedCount = attachedHosts.size
+        }
+    }
+
+    private fun unregisterAttachedHost(view: View) {
+        synchronized(bgLock) {
+            if (attachedHosts.remove(view) != null) {
+                attachedCount = attachedHosts.size
+            }
+        }
+    }
+
+    private fun recordOriginalBackground(view: View, original: Drawable?) {
+        synchronized(bgLock) {
+            attachedHosts[view] = true
+            attachedCount = attachedHosts.size
+            savedBackgrounds[view] = original
+            trackedCount = savedBackgrounds.size
+        }
+    }
+
+    private fun forgetTracked(view: View) {
+        synchronized(bgLock) {
+            if (savedBackgrounds.containsKey(view)) {
+                savedBackgrounds.remove(view)
+                trackedCount = savedBackgrounds.size
+            }
+        }
+    }
+
+    /** 用全新透明 `ColorDrawable` 替换背景，绝不调用 `setBackgroundColor(0)` 原地污染存档的 `ColorDrawable`。 */
+    private fun applyTransparent(view: View) {
+        inSelfUpdate.set(true)
+        try {
+            view.background = ColorDrawable(Color.TRANSPARENT)
+        } finally {
+            inSelfUpdate.remove()
+        }
+    }
+
+    private fun restoreOriginalBackground(view: View, reason: String) {
+        var found = false
+        var original: Drawable? = null
+        synchronized(bgLock) {
+            if (savedBackgrounds.containsKey(view)) {
+                found = true
+                original = savedBackgrounds.remove(view)
+                trackedCount = savedBackgrounds.size
+            }
+        }
+        if (!found) return
+        inSelfUpdate.set(true)
+        try {
+            runCatching { view.background = original }
+            note("AODView 还原原背景（$reason，bg=${describe(original)}）")
+        } finally {
+            inSelfUpdate.remove()
+        }
     }
 
     private fun isAodRoot(target: Any?): Boolean {
@@ -160,6 +346,15 @@ internal object AliveAodHost {
     }
 
     private fun isAlive(): Boolean {
+        // 音乐封面全屏让路期间立即交还 AOD 宿主背景控制权，避免透底
+        if (Coexist.musicCoverOn || Coexist.isCoverActiveRaw()) return false
+        // 优先直读动态壁纸渲染器实际运行态（零属性缓存延迟）
+        if (AliveRenderer.isRunning() ||
+            InfinityRenderer.isRunning() ||
+            AliveDynamicRenderer.isRunning()
+        ) {
+            return true
+        }
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - aliveAt < CACHE_MS) return aliveValue
         aliveValue = HookRuntime.systemProperty(AliveFlag.PROP_ACTIVE) == "1" ||

@@ -74,6 +74,11 @@ public final class VivoLiquidScene implements VivoScene {
     private boolean touching;
     private boolean visibilitySet;
     private boolean running;
+    private boolean systemFullAodScaling;
+
+    private boolean effectiveWallpaperZoom() {
+        return target.getWallpaperZoom() && !systemFullAodScaling;
+    }
 
     public VivoLiquidScene(
         VivoEngineRuntime runtime,
@@ -377,12 +382,36 @@ public final class VivoLiquidScene implements VivoScene {
             glassState.onModeChanged(nextMode, false, now, lockEngine);
             touchUntil = 0L;
             touching = false;
+            if (nextMode == 0) {
+                main.postAtFrontOfQueue(() -> {
+                    if (closed || controller == null) return;
+                    try {
+                        api.call(controller, "stopAnim");
+                        running = false;
+                    } catch (Exception e) {
+                        Log.w(TAG, "Liquid screen-off freeze failed", e);
+                    }
+                });
+            }
             updateAnimation();
             return;
         }
         zoom.mode(nextMode, animate, now);
         dim.target(target.getAodBrightness(), nextMode, animate, now);
         glassState.onModeChanged(nextMode, animate, now, lockEngine);
+        if (nextMode == 0 && !target.getAodAnimation()) {
+            touchUntil = 0L;
+            touching = false;
+            main.postAtFrontOfQueue(() -> {
+                if (closed || controller == null) return;
+                try {
+                    api.call(controller, "stopAnim");
+                    running = false;
+                } catch (Exception e) {
+                    Log.w(TAG, "Liquid screen-off freeze failed", e);
+                }
+            });
+        }
         updateAnimation();
         if (visible) invalidate.run();
     }
@@ -424,7 +453,7 @@ public final class VivoLiquidScene implements VivoScene {
             api.call(controller, "reLoadSource", new Class<?>[]{api.type("com.android.systemui.plugins.IVAGLayer")}, layerContract);
         }
         if (zoomChanged) {
-            zoom.enabled(next.getWallpaperZoom(), mode, now);
+            zoom.enabled(effectiveWallpaperZoom(), mode, now);
         }
         if (aodBrightChanged) {
             dim.target(next.getAodBrightness(), mode, true, now);
@@ -532,16 +561,24 @@ public final class VivoLiquidScene implements VivoScene {
     }
 
     @Override
+    public void setSystemFullAodScaling(boolean active) {
+        if (closed || systemFullAodScaling == active) return;
+        systemFullAodScaling = active;
+        zoom.enabled(effectiveWallpaperZoom(), mode, System.nanoTime());
+        if (visible) invalidate.run();
+    }
+
+    @Override
     public VivoLiquidTouchMap buildTouchMap() {
         if (closed || liquidRegion == null) return null;
-        return liquidRegion.buildTouchMap(target.sceneKey(), target.getWallpaperZoom());
+        return liquidRegion.buildTouchMap(target.sceneKey(), effectiveWallpaperZoom());
     }
 
     @Override
     public boolean preArmUnlockDissolve(long now) throws Exception {
         if (closed || lockEngine) return false;
         if (!glassState.preArmForUnlock()) return false;
-        drawAtInternal(now, 1f);
+        drawAtInternal(now, glassState.currentProg());
         return true;
     }
 

@@ -34,7 +34,8 @@ final class VivoWallpaperZoom {
 
     float sample(long now) {
         if (active) {
-            double t = Math.max(0.0, (now - previous) / 1e9);
+            // 灭屏降帧时单步最多 50ms，避免一次巨大 dt 把临界阻尼弹簧打出过冲。
+            double t = previous == 0L ? 0.0 : Math.min(0.05, Math.max(0.0, (now - previous) / 1e9));
             double x = value - target;
             double b = velocity + omega * x;
             double e = Math.exp(-omega * t);
@@ -57,6 +58,7 @@ final class VivoWallpaperZoom {
     void pause() {
         value = target;
         velocity = 0;
+        previous = 0L;
         active = false;
     }
 }

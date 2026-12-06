@@ -750,23 +750,43 @@ internal object SpatialRenderer {
         val h = handler ?: return
         h.post {
             if (runningKey == null) return@post
+            val wasAodActive = aodActive
+            val clampedBlack = black.coerceIn(0f, 1f)
+            val targetDim = 1f - clampedBlack
+            val isFullAodTarget = clampedBlack < 0.99f
             aodActive = true
             // 进 AOD 只画锁屏份（AOD 里桌面 leash 不可见），把解锁镜像关掉
             mirrorToDesk = false
-            // 归位期间必须能画，先把冻结解开（重复进 AOD / 连续两次调用也安全）
-            aodFrozen = false
             // 诊断（2026-11-07）：自定义 AOD 下 black=1.0 ⇒ 目标 0（全黑）。
             HookRuntime.log(
                 "SPATIAL AOD 进入 black=${"%.2f".format(black)} " +
-                    "目标=${"%.2f".format(1f - black.coerceIn(0f, 1f))} " +
-                    "aodDim=${"%.2f".format(aodDim)} transFrozen=$transitionFrozen",
+                    "目标=${"%.2f".format(targetDim)} " +
+                    "aodDim=${"%.2f".format(aodDim)} repeat=$wasAodActive transFrozen=$transitionFrozen",
             )
-            startAodHomingLocked(h)
-            animateDimLocked(h, 1f - black.coerceIn(0f, 1f), AOD_ANIM_MS)
-            // **AOD 第一帧就要可见**（v1.20.5）：进 AOD 可能紧跟一次解锁淡出，alpha 停在 0
-            // 且 800ms 锁存把复位压到 ~817ms 后 ⇒ 那段露的是系统原壁纸。
-            // 顺序放在压暗之后：先下发内容（dim 目标）再抬 alpha，避免"新 alpha + 旧亮帧"闪一帧。
-            raiseLockedNow("进入 AOD")
+            // 已在全屏 AOD 期间收到 `onBrightnessChanged` 二次调入：只无缝改压暗目标，
+            // 不重置归位动画、不重复解冻或抬层，避免亮度 V 型回弹与归位重跑。
+            val curve: AodDimCurve
+            val durationMs: Long
+            if (!isFullAodTarget) {
+                curve = AodDimCurve.LINEAR
+                durationMs = AodDimTiming.FAST_DIM_MS
+            } else if (wasAodActive) {
+                curve = AodDimCurve.RETARGET_SMOOTH
+                durationMs = AodDimTiming.FULL_AOD_RETARGET_MS
+            } else {
+                curve = AodDimCurve.ENTER_SMOOTH
+                durationMs = AodDimTiming.FULL_AOD_ENTER_MS
+            }
+            if (!wasAodActive || !isFullAodTarget) {
+                // 首次进 AOD 或切换为自定义全黑 AOD：允许归位重绘并确保首帧可见。
+                aodFrozen = false
+                startAodHomingLocked(h)
+                animateDimLocked(h, targetDim, durationMs, curve)
+                // **AOD 第一帧就要可见**（v1.20.5）：顺序放在压暗之后，避免"新 alpha + 旧亮帧"闪一帧。
+                raiseLockedNow("进入 AOD")
+            } else {
+                animateDimLocked(h, targetDim, durationMs, curve)
+            }
         }
     }
 
@@ -869,12 +889,17 @@ internal object SpatialRenderer {
     }
 
     /** 压暗渐变（handler 节拍，[AOD_STEP_MS] 一步）。 */
-    private fun animateDimLocked(h: Handler, target: Float, durationMs: Long) {
+    private fun animateDimLocked(
+        h: Handler,
+        target: Float,
+        durationMs: Long,
+        curve: AodDimCurve = AodDimCurve.LINEAR,
+    ) {
         // 同一时刻只允许一条渐变：否则进/出 AOD 挨得近时两条 tick 会互相覆盖，终值不可预期。
         cancelDimAnimLocked()
         val from = aodDim
         dimTarget = target
-        if (kotlin.math.abs(target - from) < 0.001f) {
+        if (kotlin.math.abs(target - from) < 0.001f || durationMs <= 0L) {
             applyDimLocked(target)
             return
         }
@@ -889,7 +914,7 @@ internal object SpatialRenderer {
                 }
                 val t = ((SystemClock.elapsedRealtime() - t0).toFloat() / durationMs)
                     .coerceIn(0f, 1f)
-                applyDimLocked(from + (target - from) * t)
+                applyDimLocked(AodDimTiming.stepValue(from, target, t, curve))
                 if (t < 1f) h.postDelayed(this, AOD_STEP_MS) else dimTick = null
             }
         }
@@ -1847,8 +1872,12 @@ internal object SpatialRenderer {
                 // 800ms 淡出锁存挡着 ⇒ 那段时间屏上是系统原壁纸（真机日志实测 387ms）。
                 // 这里旁路锁存先抬 alpha 且**不补帧**（灭屏时任何 swap 都可能阻塞）。
                 if (i?.action == Intent.ACTION_SCREEN_OFF) {
+                    // 灭屏瞬间冻结亮度插值与陀螺积分。aodFrozen 对传感器线程立即可见；
+                    // 压暗渐变在 GL 线程作废并停在当前 aodDim，等 onEnterAod 再开一条。
+                    aodFrozen = true
                     handler?.post {
                         if (runningKey == null) return@post
+                        cancelDimAnimLocked()
                         raiseLockedNow("灭屏", draw = false)
                     }
                     return

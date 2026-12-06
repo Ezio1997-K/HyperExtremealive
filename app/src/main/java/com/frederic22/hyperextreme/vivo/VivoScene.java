@@ -10,6 +10,13 @@ public interface VivoScene extends AutoCloseable {
 
     void setMode(int nextMode, boolean animate);
 
+    /**
+     * 告知场景系统当前是否由全屏 AOD 原生 `doWallpaperScaleAnim` 接管壁纸 leash 缩放（1.05 ↔ 1.00）。
+     * 为 true 时避让内部 `VivoWallpaperZoom`，防止桌面灭屏时双重 1.05 叠加跳变至 1.1025。
+     */
+    default void setSystemFullAodScaling(boolean active) {
+    }
+
     void updateTuning(VivoServiceTarget next) throws Exception;
 
     boolean shouldKeepAnimating();

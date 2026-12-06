@@ -8,11 +8,11 @@ import com.frederic22.hyperextreme.screenoff.ScreenOffPrefs
 /**
  * 依赖 AOD 的壁纸（Alive 照片 / Alive 动态 / Infinity）应用前置 AOD 检测与自动恢复工具。
  *
- * 1. 先停用熄屏特效（[ScreenOffPrefs.disableIfEnabled]），解除 `ScreenOffBridge` 的纯内存 AOD 抑制；
- * 2. 读取 `Settings.Secure` 的 `doze_always_on`（[AodState.KEY_ENABLED]）：
+ * 1. 读取 `Settings.Secure` 的 `doze_always_on`（[AodState.KEY_ENABLED]）：
  *    - 若已为 `1`，不重复写入；
  *    - 若未开启，通过 [RootShell] 自动恢复 `doze_always_on = 1`（若 HyperOS `aod_mode_user_set == 0` 一并恢复为 `1`），
- *      并打印恢复前后键值日志供真机核查。
+ *      并打印恢复前后键值日志供真机核查；
+ * 2. 在非兼容模式下按需关闭互斥的熄屏特效（[ScreenOffPrefs.disableIfEnabledUnlessCompat]）。
  */
 internal object AodGuard {
 

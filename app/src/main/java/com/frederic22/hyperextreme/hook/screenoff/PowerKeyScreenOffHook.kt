@@ -14,6 +14,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.os.UserHandle
 import android.util.Log
+import android.view.Display
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import java.lang.ref.WeakReference
@@ -38,10 +39,8 @@ internal data class PowerKeyMethodSpec(
 }
 
 internal enum class SleepSignatureKind {
-    /** `(long eventTime, int reason, int flags)` — `goToSleep` / `sleepDefaultDisplay`。 */
+    /** `(long eventTime, int reason, int flags) -> void` — `goToSleep` / `sleepDefaultDisplay`。 */
     TIME_REASON_FLAGS,
-    /** `(long eventTime, int flags)` — `sleepDefaultDisplayFromPowerButton`，隐含 `reason=POWER_BUTTON(4)`。 */
-    TIME_FLAGS_POWER_BUTTON,
 }
 
 internal data class SleepMethodBinding(
@@ -63,24 +62,19 @@ internal object PowerKeySignatureResolver {
                     m.parameterTypes[2] == Boolean::class.javaPrimitiveType)
         }
 
-        // 2. 灭屏点：兼容 goToSleep(JII)V、sleepDefaultDisplay(JII)V 及 sleepDefaultDisplayFromPowerButton(JI)V
-        val sleepBindings = ArrayList<SleepMethodBinding>(3)
+        // 2. 灭屏点：仅接管返回类型为 void 的三参 goToSleep(JII)V / sleepDefaultDisplay(JII)V；
+        //    严禁接管返回 boolean 的 sleepDefaultDisplayFromPowerButton(JI)Z（返回 null 会在拆箱时抛出 NPE）。
+        val sleepBindings = ArrayList<SleepMethodBinding>(2)
         for (m in declared) {
             val p = m.parameterTypes
-            when {
-                (m.name == "goToSleep" || m.name == "sleepDefaultDisplay") &&
-                    p.size == 3 &&
-                    p[0] == Long::class.javaPrimitiveType &&
-                    p[1] == Int::class.javaPrimitiveType &&
-                    p[2] == Int::class.javaPrimitiveType -> {
-                    sleepBindings.add(SleepMethodBinding(m, SleepSignatureKind.TIME_REASON_FLAGS))
-                }
-                m.name == "sleepDefaultDisplayFromPowerButton" &&
-                    p.size == 2 &&
-                    p[0] == Long::class.javaPrimitiveType &&
-                    p[1] == Int::class.javaPrimitiveType -> {
-                    sleepBindings.add(SleepMethodBinding(m, SleepSignatureKind.TIME_FLAGS_POWER_BUTTON))
-                }
+            if ((m.name == "goToSleep" || m.name == "sleepDefaultDisplay") &&
+                m.returnType == Void.TYPE &&
+                p.size == 3 &&
+                p[0] == Long::class.javaPrimitiveType &&
+                p[1] == Int::class.javaPrimitiveType &&
+                p[2] == Int::class.javaPrimitiveType
+            ) {
+                sleepBindings.add(SleepMethodBinding(m, SleepSignatureKind.TIME_REASON_FLAGS))
             }
         }
 
@@ -260,7 +254,11 @@ internal class PowerKeyHandoffStateMachine(
                 fallbackArgs = cur.eventTime to cur.flags
             }
         }
-        fallbackArgs?.let { (et, fl) -> invokeFallbackProtected(et, fl) }
+        fallbackArgs?.let { (et, fl) ->
+            // 300ms 接单超时兜底前先向 SystemUI 撤销同一 reqId，杜绝迟到的 SLEEP 广播被重放或二次补发灭屏
+            runCatching { dispatchCancelToSystemUi(reqId) }
+            invokeFallbackProtected(et, fl)
+        }
     }
 
     private fun onFinalWatchdogTimeout(reqId: Long) {
@@ -324,6 +322,26 @@ internal object PowerKeyScreenOffHook {
     private const val LOG_TAG = "MaskSwapHook"
     private const val CLS_PHONE_WINDOW_MANAGER = "com.android.server.policy.PhoneWindowManager"
     private const val CLS_SYSTEM_PROPERTIES = "android.os.SystemProperties"
+    internal const val DEFAULT_DISPLAY_GROUP_ID = 0
+
+    /**
+     * 主屏电源键短按隔离：
+     * - API 34–37 签名 `powerPress(long eventTime, int count, int displayId)` 中仅放行主屏 `DEFAULT_DISPLAY(0)`；
+     * - API 33 签名 `powerPress(long eventTime, int count, boolean beganFromNonInteractive)` 第 3 参为 Boolean，直接视为有效主屏入口。
+     */
+    internal fun isDefaultDisplayPowerPress(thirdArg: Any?): Boolean =
+        thirdArg !is Int || thirdArg == Display.DEFAULT_DISPLAY
+
+    /**
+     * 主电源组入睡隔离：
+     * - API 33 单参 `startedGoingToSleep(int reason)` 为全局入睡通知，不按 `displayGroupId` 过滤；
+     * - API 34+ 双参 `startedGoingToSleep(int displayGroupId, int reason)` 仅允许主电源组（`0`）撤消主屏看门狗。
+     */
+    internal fun isDefaultDisplayGroupSleep(paramCount: Int, firstArg: Any?): Boolean =
+        paramCount <= 1 || firstArg !is Int || firstArg == DEFAULT_DISPLAY_GROUP_ID
+
+    internal fun isDefaultDisplayGroupSleep(firstArg: Any?): Boolean =
+        isDefaultDisplayGroupSleep(paramCount = 2, firstArg = firstArg)
 
     private val installed = AtomicBoolean(false)
     private val ackReceiverRegistered = AtomicBoolean(false)
@@ -336,7 +354,7 @@ internal object PowerKeyScreenOffHook {
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
-    private val stateMachine = PowerKeyHandoffStateMachine(
+    private val stateMachine: PowerKeyHandoffStateMachine = PowerKeyHandoffStateMachine(
         isEnabled = { isPowerKeyTakeoverEnabled() },
         nowUptimeMs = { SystemClock.uptimeMillis() },
         scheduleWatchdog = { reqId, delayMs, isFinal, onTimeout ->
@@ -353,21 +371,33 @@ internal object PowerKeyScreenOffHook {
             cancelWatchdog
         },
         dispatchSleepToSystemUi = { reqId, eventTime, flags ->
-            sendToSystemUi(
-                Intent(PowerKeyBridgeProtocol.ACTION_POWER_KEY_SLEEP).apply {
+            val pwm = pwmRef?.get()
+            if (resolveContext(pwm) == null) {
+                false
+            } else {
+                val intent = Intent(PowerKeyBridgeProtocol.ACTION_POWER_KEY_SLEEP).apply {
                     putExtra(PowerKeyBridgeProtocol.EXTRA_REQ_ID, reqId)
                     putExtra(PowerKeyBridgeProtocol.EXTRA_EVENT_TIME, eventTime)
                     putExtra(PowerKeyBridgeProtocol.EXTRA_FLAGS, flags)
-                },
-            )
+                }
+                mainHandler.post {
+                    val host = pwmRef?.get() ?: pwm
+                    val ackReady = host != null && ensureAckReceiverRegisteredOnMain(host)
+                    val sent = ackReady && sendToSystemUi(intent)
+                    if (!sent) {
+                        stateMachine.onSystemUiAck(reqId, accepted = false)
+                    }
+                }
+            }
         },
         dispatchCancelToSystemUi = { reqId ->
             Log.w(LOG_TAG, "ScreenOff(sys_server): 动画期间二次普通短按电源键，发送取消广播 reqId=$reqId")
-            sendToSystemUi(
-                Intent(PowerKeyBridgeProtocol.ACTION_POWER_KEY_CANCEL).apply {
-                    putExtra(PowerKeyBridgeProtocol.EXTRA_REQ_ID, reqId)
-                },
-            )
+            val intent = Intent(PowerKeyBridgeProtocol.ACTION_POWER_KEY_CANCEL).apply {
+                putExtra(PowerKeyBridgeProtocol.EXTRA_REQ_ID, reqId)
+            }
+            mainHandler.post {
+                sendToSystemUi(intent)
+            }
         },
         executeFallbackSleep = { eventTime, flags ->
             invokeOriginalGoToSleep(eventTime, flags)
@@ -423,6 +453,10 @@ internal object PowerKeyScreenOffHook {
                 m.isAccessible = true
                 val handle = module.hook(m).intercept(object : XposedInterface.Hooker {
                     override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val thirdArg = chain.getArgs().getOrNull(2)
+                        if (!isDefaultDisplayPowerPress(thirdArg)) {
+                            return chain.proceed()
+                        }
                         chain.getThisObject()?.let { pwm ->
                             pwmRef = WeakReference(pwm)
                             ensureAckReceiverRegistered(pwm)
@@ -447,7 +481,7 @@ internal object PowerKeyScreenOffHook {
             }
         }
 
-        // 2. 灭屏点：goToSleep(JII) / sleepDefaultDisplay(JII) / sleepDefaultDisplayFromPowerButton(JI)
+        // 2. 灭屏点：仅接管 void 返回类型的 goToSleep(JII)V / sleepDefaultDisplay(JII)V
         for (binding in spec.sleepMethods) {
             runCatching {
                 binding.method.isAccessible = true
@@ -458,17 +492,8 @@ internal object PowerKeyScreenOffHook {
                             ensureAckReceiverRegistered(pwm)
                         }
                         val eventTime = (chain.getArg(0) as? Long) ?: SystemClock.uptimeMillis()
-                        val (reason, flags) = when (binding.kind) {
-                            SleepSignatureKind.TIME_REASON_FLAGS -> {
-                                val r = (chain.getArg(1) as? Int) ?: -1
-                                val f = (chain.getArg(2) as? Int) ?: 0
-                                r to f
-                            }
-                            SleepSignatureKind.TIME_FLAGS_POWER_BUTTON -> {
-                                val f = (chain.getArg(1) as? Int) ?: 0
-                                PowerKeyBridgeProtocol.GO_TO_SLEEP_REASON_POWER_BUTTON to f
-                            }
-                        }
+                        val reason = (chain.getArg(1) as? Int) ?: -1
+                        val flags = (chain.getArg(2) as? Int) ?: 0
                         val intercepted = runCatching {
                             stateMachine.onGoToSleepIntercept(eventTime, reason, flags)
                         }.getOrDefault(false)
@@ -489,12 +514,17 @@ internal object PowerKeyScreenOffHook {
             }
         }
 
-        // 3. 必要完成点：startedGoingToSleep(...)
+        // 3. 必要完成点：startedGoingToSleep(int) / startedGoingToSleep(int, int)
         for (m in spec.startedGoingToSleepMethods) {
             runCatching {
                 m.isAccessible = true
+                val paramCount = m.parameterCount
                 val handle = module.hook(m).intercept(object : XposedInterface.Hooker {
                     override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val firstArg = chain.getArgs().firstOrNull()
+                        if (!isDefaultDisplayGroupSleep(paramCount, firstArg)) {
+                            return chain.proceed()
+                        }
                         stateMachine.onStartedGoingToSleep()
                         return chain.proceed()
                     }
@@ -542,9 +572,18 @@ internal object PowerKeyScreenOffHook {
 
     private fun ensureAckReceiverRegistered(pwm: Any) {
         if (ackReceiverRegistered.get()) return
-        val ctx = resolveContext(pwm) ?: return
-        if (!ackReceiverRegistered.compareAndSet(false, true)) return
-        runCatching {
+        val pwmWeak = WeakReference(pwm)
+        mainHandler.post {
+            val host = pwmWeak.get() ?: pwmRef?.get() ?: return@post
+            ensureAckReceiverRegisteredOnMain(host)
+        }
+    }
+
+    private fun ensureAckReceiverRegisteredOnMain(pwm: Any): Boolean {
+        if (ackReceiverRegistered.get()) return true
+        val ctx = resolveContext(pwm) ?: return false
+        if (!ackReceiverRegistered.compareAndSet(false, true)) return ackReceiverRegistered.get()
+        return runCatching {
             val rx = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
                     if (intent?.action != PowerKeyBridgeProtocol.ACTION_POWER_KEY_ACK) return
@@ -572,10 +611,11 @@ internal object PowerKeyScreenOffHook {
                 Context.RECEIVER_EXPORTED,
             )
             Log.w(LOG_TAG, "ScreenOff(sys_server): 已注册 SystemUI ACK 接收器")
+            true
         }.onFailure {
             ackReceiverRegistered.set(false)
             Log.w(LOG_TAG, "ScreenOff(sys_server): 注册 ACK 接收器失败 ${it.javaClass.simpleName}:${it.message}")
-        }
+        }.getOrDefault(false)
     }
 
     @SuppressLint("MissingPermission")

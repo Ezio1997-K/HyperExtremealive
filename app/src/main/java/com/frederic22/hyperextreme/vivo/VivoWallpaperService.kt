@@ -26,6 +26,7 @@ import android.view.Display
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.ViewConfiguration
+import com.frederic22.hyperextreme.data.AodState
 import com.frederic22.hyperextreme.hook.screenoff.PowerKeyBridgeProtocol
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -61,6 +62,30 @@ class VivoWallpaperService : WallpaperService() {
 
         /** 模块内部（App → `:vivo_wallpaper`）控制广播的发送方权限。 */
         internal fun resolveModuleSenderPermission(): String = VivoPresetStore.PERM_VIVO_BRIDGE
+
+        /** 息屏指纹直解桌面防抖窗口：过滤 AOD → HOME 瞬态 16~50ms `isKeyguardLocked=true` 竞态。 */
+        internal const val LOCK_WAKE_CONFIRM_MS = 90L
+
+        /** 隐藏桌面引擎预刷纹理确认窗口：晚于锁屏确认，确保锁屏已真实进入锁屏态并发布有效快照。 */
+        internal const val DESKTOP_PREARM_CONFIRM_MS = 140L
+
+        /** 灭屏途中系统仍报 STATE_ON 时，阻止 `onDisplayChanged` 把模式从 0 反向弹回 1/2。 */
+        internal fun shouldBlockDisplayBounceWhileSleeping(
+            sleeping: Boolean,
+            currentMode: Int,
+            nextMode: Int,
+        ): Boolean = sleeping && currentMode == 0 && nextMode != 0
+
+        /** 仅锁屏纹理从息屏（mode=0）唤醒进入锁屏（mode=1）时走短防抖确认，避免指纹直解闪现纹理。 */
+        internal fun shouldDeferLockOnlyWakeFromSleep(
+            currentMode: Int,
+            nextMode: Int,
+            texStyle: Int,
+            texScope: Int,
+        ): Boolean = currentMode == 0 &&
+            nextMode == 1 &&
+            texStyle > VivoFlashSpec.TEX_STYLE_NONE &&
+            texScope == VivoFlashSpec.TEX_SCOPE_LOCK
 
         /**
          * `com.android.systemui` → `:vivo_wallpaper` 反向回执/同步广播的发送方权限：
@@ -126,6 +151,10 @@ class VivoWallpaperService : WallpaperService() {
         private var dirty = true
         private var currentMode = 2
         private var musicCoverActive = false
+        private var sleeping = false
+        private var systemFullAodScaling = false
+        private var pendingLockWakeConfirm: Runnable? = null
+        private var pendingDesktopPreArmConfirm: Runnable? = null
         @Volatile private var seenLockscreenVisibility = false
 
         private var desktopDownX = 0f
@@ -229,18 +258,24 @@ class VivoWallpaperService : WallpaperService() {
                     if (destroyed) return@post
                     when (action) {
                         Intent.ACTION_SCREEN_OFF -> {
+                            sleeping = true
+                            cancelWakeConfirms()
+                            refreshSystemFullAodScaling()
                             updateMode(0, animate = true)
                             if (!isLockscreenEngine() && isDesktopEngine() && !visible) {
                                 renderHiddenUnlockPreArm(arm = false)
                             }
                         }
-                        Intent.ACTION_USER_PRESENT -> updateMode(2, animate = true)
+                        Intent.ACTION_USER_PRESENT -> {
+                            sleeping = false
+                            cancelWakeConfirms()
+                            updateMode(2, animate = true)
+                        }
                         Intent.ACTION_SCREEN_ON -> {
-                            val next = if (keyguardManager?.isKeyguardLocked == true) 1 else 2
-                            updateMode(next, animate = true)
-                            if (next == 1 && !isLockscreenEngine() && isDesktopEngine() && !visible) {
-                                renderHiddenUnlockPreArm(arm = true)
-                            }
+                            sleeping = false
+                            cancelWakeConfirms()
+                            refreshSystemFullAodScaling()
+                            handleWakeTransition(animate = true, allowDesktopPreArm = true)
                         }
                     }
                 }
@@ -506,6 +541,7 @@ class VivoWallpaperService : WallpaperService() {
             val posted = gl?.post {
                 surfaceReady = false
                 cancelFrame()
+                cancelWakeConfirms()
                 gl?.removeCallbacks(depthSettleCheck)
                 val d = display
                 val es = eglSurface
@@ -534,10 +570,22 @@ class VivoWallpaperService : WallpaperService() {
                 if (destroyed) return@post
                 this.visible = visible
                 if (visible) {
+                    if (!isLockscreenEngine() && isDesktopEngine()) {
+                        cancelWakeConfirms()
+                    }
+                    refreshSystemFullAodScaling(syncTouchAndDepth = true)
                     val nextMode = inferMode()
-                    if (nextMode != currentMode) {
-                        currentMode = nextMode
-                        scene?.setMode(nextMode, false)
+                    val tgt = activeTarget
+                    if (!shouldBlockDisplayBounceWhileSleeping(sleeping, currentMode, nextMode) && nextMode != currentMode) {
+                        if (tgt != null &&
+                            isLockscreenEngine() &&
+                            shouldDeferLockOnlyWakeFromSleep(currentMode, nextMode, tgt.texStyle, tgt.texScope)
+                        ) {
+                            scheduleLockWakeConfirm(animate = true)
+                        } else {
+                            currentMode = nextMode
+                            scene?.setMode(nextMode, false)
+                        }
                     }
                     reloadConfigIfNeeded(force = false)
                     scene?.setVisible(true)
@@ -545,6 +593,9 @@ class VivoWallpaperService : WallpaperService() {
                     dirty = true
                     if (surfaceReady && !(musicCoverActive && currentMode != 2)) scheduleFrame()
                 } else {
+                    if (isLockscreenEngine()) {
+                        cancelWakeConfirms()
+                    }
                     cancelFrame()
                     scene?.setVisible(false)
                     syncDepthAnimatingState(force = false)
@@ -561,12 +612,21 @@ class VivoWallpaperService : WallpaperService() {
             resultRequested: Boolean,
         ): Bundle? {
             if ("android.wallpaper.goingtosleep" == action) {
-                gl?.post { if (!destroyed) updateMode(0, animate = true) }
+                gl?.post {
+                    if (!destroyed) {
+                        sleeping = true
+                        cancelWakeConfirms()
+                        refreshSystemFullAodScaling()
+                        updateMode(0, animate = true)
+                    }
+                }
             } else if ("android.wallpaper.wakingup" == action) {
                 gl?.post {
                     if (!destroyed) {
-                        val next = if (keyguardManager?.isKeyguardLocked == true) 1 else 2
-                        updateMode(next, animate = true)
+                        sleeping = false
+                        cancelWakeConfirms()
+                        refreshSystemFullAodScaling()
+                        handleWakeTransition(animate = true, allowDesktopPreArm = false)
                     }
                 }
             }
@@ -578,10 +638,15 @@ class VivoWallpaperService : WallpaperService() {
             gl?.post {
                 if (destroyed) return@post
                 if (inAmbientMode) {
+                    sleeping = true
+                    cancelWakeConfirms()
+                    refreshSystemFullAodScaling()
                     updateMode(0, animate = animationDuration > 0L)
                 } else if (powerManager?.isInteractive == true) {
-                    val next = if (keyguardManager?.isKeyguardLocked == true) 1 else 2
-                    updateMode(next, animate = animationDuration > 0L)
+                    sleeping = false
+                    cancelWakeConfirms()
+                    refreshSystemFullAodScaling()
+                    handleWakeTransition(animate = animationDuration > 0L, allowDesktopPreArm = false)
                 }
             }
         }
@@ -593,6 +658,16 @@ class VivoWallpaperService : WallpaperService() {
             gl?.post {
                 if (destroyed) return@post
                 val next = inferMode()
+                if (shouldBlockDisplayBounceWhileSleeping(sleeping, currentMode, next)) {
+                    return@post
+                }
+                val tgt = activeTarget
+                if (tgt != null && shouldDeferLockOnlyWakeFromSleep(currentMode, next, tgt.texStyle, tgt.texScope)) {
+                    if (isLockscreenEngine()) {
+                        scheduleLockWakeConfirm(animate = true)
+                    }
+                    return@post
+                }
                 if (next != currentMode) {
                     updateMode(next, animate = true)
                 }
@@ -613,6 +688,7 @@ class VivoWallpaperService : WallpaperService() {
                 visible = false
                 surfaceReady = false
                 cancelFrame()
+                cancelWakeConfirms()
                 gl?.removeCallbacks(depthSettleCheck)
                 if (!isPreview) {
                     val remaining = activeNonPreviewEngines.decrementAndGet().coerceAtLeast(0)
@@ -640,6 +716,72 @@ class VivoWallpaperService : WallpaperService() {
             gl = null
             thread.quitSafely()
             super.onDestroy()
+        }
+
+        private fun cancelWakeConfirms() {
+            pendingLockWakeConfirm?.let { gl?.removeCallbacks(it) }
+            pendingLockWakeConfirm = null
+            pendingDesktopPreArmConfirm?.let { gl?.removeCallbacks(it) }
+            pendingDesktopPreArmConfirm = null
+        }
+
+        private fun refreshSystemFullAodScaling(syncTouchAndDepth: Boolean = false) {
+            val fullAod = AodState.enabled(this@VivoWallpaperService) &&
+                AodState.fullScreen(this@VivoWallpaperService)
+            val changed = fullAod != systemFullAodScaling
+            systemFullAodScaling = fullAod
+            scene?.setSystemFullAodScaling(fullAod)
+            if (changed && syncTouchAndDepth && isLockscreenEngine()) {
+                val curTarget = activeTarget
+                val curScene = scene
+                if (curTarget != null && curScene != null) {
+                    publishLockscreenSnapshots(curScene, curTarget)
+                }
+            }
+        }
+
+        private fun handleWakeTransition(animate: Boolean, allowDesktopPreArm: Boolean) {
+            val locked = keyguardManager?.isKeyguardLocked == true
+            val next = if (locked) 1 else 2
+            val tgt = activeTarget
+            if (tgt != null && shouldDeferLockOnlyWakeFromSleep(currentMode, next, tgt.texStyle, tgt.texScope)) {
+                if (isLockscreenEngine()) {
+                    scheduleLockWakeConfirm(animate)
+                } else if (allowDesktopPreArm && isDesktopEngine() && !visible) {
+                    scheduleDesktopPreArmConfirm()
+                }
+                return
+            }
+            updateMode(next, animate = animate)
+            if (allowDesktopPreArm && next == 1 && !isLockscreenEngine() && isDesktopEngine() && !visible) {
+                scheduleDesktopPreArmConfirm()
+            }
+        }
+
+        private fun scheduleLockWakeConfirm(animate: Boolean) {
+            pendingLockWakeConfirm?.let { gl?.removeCallbacks(it) }
+            val task = Runnable {
+                pendingLockWakeConfirm = null
+                if (destroyed || sleeping || powerManager?.isInteractive != true) return@Runnable
+                val next = if (keyguardManager?.isKeyguardLocked == true) 1 else 2
+                updateMode(next, animate = animate && next == 1)
+            }
+            pendingLockWakeConfirm = task
+            gl?.postDelayed(task, LOCK_WAKE_CONFIRM_MS)
+        }
+
+        private fun scheduleDesktopPreArmConfirm() {
+            if (isLockscreenEngine() || !isDesktopEngine() || visible) return
+            pendingDesktopPreArmConfirm?.let { gl?.removeCallbacks(it) }
+            val task = Runnable {
+                pendingDesktopPreArmConfirm = null
+                if (destroyed || visible || sleeping || powerManager?.isInteractive != true) return@Runnable
+                if (keyguardManager?.isKeyguardLocked == true) {
+                    renderHiddenUnlockPreArm(arm = true)
+                }
+            }
+            pendingDesktopPreArmConfirm = task
+            gl?.postDelayed(task, DESKTOP_PREARM_CONFIRM_MS)
         }
 
         private fun inferMode(): Int {
@@ -791,7 +933,7 @@ class VivoWallpaperService : WallpaperService() {
                 cropX = t.cropX,
                 cropY = t.cropY,
                 cropZoom = t.cropZoom,
-                wallpaperZoom = t.wallpaperZoom,
+                wallpaperZoom = t.wallpaperZoom && !systemFullAodScaling,
                 animating = animating,
                 processGen = gen,
                 seq = seq,
@@ -897,6 +1039,9 @@ class VivoWallpaperService : WallpaperService() {
                 scene = created
                 sceneRef = created
                 activeTarget = next
+                systemFullAodScaling = AodState.enabled(this@VivoWallpaperService) &&
+                    AodState.fullScreen(this@VivoWallpaperService)
+                created.setSystemFullAodScaling(systemFullAodScaling)
                 created.setMusicYielded(musicCoverActive)
                 created.setVisible(visible)
                 if (isLockscreenEngine()) {

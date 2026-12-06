@@ -1184,6 +1184,16 @@ class HookEntry : XposedModule() {
                 object : XposedInterface.Hooker {
                     override fun intercept(chain: XposedInterface.Chain): Any? {
                         val result = chain.proceed()
+                        if (AliveAodHost.hasTrackedViews()) {
+                            val args = chain.getArgs()
+                            val vis = args.getOrNull(1) as? Int ?: -1
+                            runCatching {
+                                AliveAodHost.onAodViewVisibilityChanged(
+                                    chain.getThisObject() as? View,
+                                    vis,
+                                )
+                            }
+                        }
                         // 按钮还没拿到时直接返回 —— 免得为了一个必然命不中的比对去取参数。
                         if (LockScreenButton.hasButton()) {
                             val args = chain.getArgs()
@@ -1207,6 +1217,9 @@ class HookEntry : XposedModule() {
                 object : XposedInterface.Hooker {
                     override fun intercept(chain: XposedInterface.Chain): Any? {
                         val result = chain.proceed()
+                        if (AliveAodHost.hasTrackedViews()) {
+                            runCatching { AliveAodHost.onAodViewDetached(chain.getThisObject() as? View) }
+                        }
                         if (LockScreenButton.hasButton()) {
                             LockScreenButton.onButtonDetached(chain.getThisObject() as? View)
                         }

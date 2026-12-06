@@ -298,7 +298,7 @@ internal fun ScreenOffFxDetail() {
 
         Spacer(Modifier.height(BLOCK_GAP))
 
-        // 极简设置卡：兼容动态壁纸 + 显示熄屏时钟 + 省电模式停用
+        // 极简设置卡：兼容动态壁纸 + 省电模式停用（全面兼容系统原生 AOD，不篡改息屏显示设置）
         Card(
             modifier = Modifier
                 .fillMaxWidth()
@@ -335,18 +335,8 @@ internal fun ScreenOffFxDetail() {
                 },
             )
             SwitchRow(
-                title = "显示熄屏时钟",
-                summary = "动画播完后保留纯黑底息屏时钟，关闭则直接进入纯黑屏",
-                checked = config.showAodClock,
-                onCheckedChange = { on -> updateConfig { it.copy(showAodClock = on) } },
-            )
-            SwitchRow(
                 title = "省电模式下停用",
-                summary = if (config.compatDynamicWallpaper) {
-                    "系统开启省电模式时自动回退原生熄屏"
-                } else {
-                    "独立熄屏效果，仅兼容无完整息屏动画的壁纸，与 Alive / Infinity 互斥"
-                },
+                summary = "系统开启省电模式时自动回退原生熄屏",
                 checked = config.respectLpm,
                 onCheckedChange = { on -> updateConfig { it.copy(respectLpm = on) } },
             )

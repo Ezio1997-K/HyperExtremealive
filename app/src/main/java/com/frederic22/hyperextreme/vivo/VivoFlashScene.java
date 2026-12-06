@@ -69,6 +69,11 @@ public final class VivoFlashScene implements VivoScene {
     private volatile boolean musicYielded;
     private boolean visibilitySet;
     private boolean running;
+    private boolean systemFullAodScaling;
+
+    private boolean effectiveWallpaperZoom() {
+        return target.getWallpaperZoom() && !systemFullAodScaling;
+    }
 
     public VivoFlashScene(
         Context host,
@@ -313,12 +318,16 @@ public final class VivoFlashScene implements VivoScene {
             zoom.mode(nextMode, false, now);
             dim.target(0f, nextMode, false, now);
             glassState.onModeChanged(nextMode, false, now, lockEngine);
+            if (nextMode == 0 && sensorGain != null) sensorGain.stop();
             updateAnimation();
             return;
         }
         zoom.mode(nextMode, animate, now);
         dim.target(target.getAodBrightness(), nextMode, animate, now);
         glassState.onModeChanged(nextMode, animate, now, lockEngine);
+        if (nextMode == 0 && sensorGain != null && !target.getAodAnimation()) {
+            sensorGain.stop();
+        }
         updateAnimation();
         if (visible) invalidate.run();
     }
@@ -343,7 +352,7 @@ public final class VivoFlashScene implements VivoScene {
             layer.bindLiveFlashMask(api, controller, next.getArea());
         }
         if (zoomChanged) {
-            zoom.enabled(next.getWallpaperZoom(), mode, now);
+            zoom.enabled(effectiveWallpaperZoom(), mode, now);
         }
         if (aodBrightChanged) {
             dim.target(next.getAodBrightness(), mode, true, now);
@@ -412,10 +421,18 @@ public final class VivoFlashScene implements VivoScene {
     }
 
     @Override
+    public void setSystemFullAodScaling(boolean active) {
+        if (closed || systemFullAodScaling == active) return;
+        systemFullAodScaling = active;
+        zoom.enabled(effectiveWallpaperZoom(), mode, System.nanoTime());
+        if (visible) invalidate.run();
+    }
+
+    @Override
     public boolean preArmUnlockDissolve(long now) throws Exception {
         if (closed || lockEngine) return false;
         if (!glassState.preArmForUnlock()) return false;
-        drawAtInternal(now, 1f);
+        drawAtInternal(now, glassState.currentProg());
         return true;
     }
 

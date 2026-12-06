@@ -441,7 +441,7 @@ internal object RasterRenderer {
     private var homeArmRun: Runnable? = null
 
     // AOD / 灭屏
-    private var aodFrozen = false
+    @Volatile private var aodFrozen = false
     private var fullAod = false
     /**
      * **是否处于 AOD**（v1.20.5，2026-11-07）。
@@ -467,6 +467,10 @@ internal object RasterRenderer {
     private var aodHomeGen = 0
     /** AOD 归位时长（毫秒）—— 与空间壁纸 `HOME_DURATION_MS` 同一手感。 */
     private val AOD_HOME_MS = 750L
+    /** AOD 压暗渐变 tick / 代际号 / 目标值（与 `SpatialRenderer` 对齐，消除全屏 AOD `0.5→0.3` 硬切闪烁）。 */
+    private var dimTick: Runnable? = null
+    private var dimGen = 0
+    @Volatile private var dimTarget = 1f
     /** AOD 压暗系数（1 = 原亮度）。**volatile**：景深层 AGSL 在主线程读同一个值。 */
     @Volatile private var dim = 1f
     private var screenReceiver: BroadcastReceiver? = null
@@ -1125,6 +1129,8 @@ internal object RasterRenderer {
         aodFrozen = false
         fullAod = false
         cancelAodHoming()
+        cancelDimAnim()
+        dimTarget = 1f
         dim = 1f
         currentAlpha = 1f
         cancelFade()
@@ -1232,6 +1238,10 @@ internal object RasterRenderer {
             Surface.ROTATION_270 -> -x
             else -> y
         }
+        if (aodFrozen) {
+            lastGyroAt = 0L
+            return
+        }
         if (lastGyroAt == 0L) {
             lastGyroAt = ts
             return
@@ -1239,11 +1249,10 @@ internal object RasterRenderer {
         val dt = (ts - lastGyroAt) / 1_000_000_000f
         lastGyroAt = ts
         // 时间跳变（休眠 / 首帧）直接丢，不要拿一个巨大的 dt 去积分。
-        if (dt <= 0f || dt > 0.5f) return
+        if (dt <= 0f || dt > 0.05f) return
 
         val a = dt / (dt + RasterGlCore.GYRO_TAU_S)
         gyroRate += (w - gyroRate) * a
-        if (aodFrozen) return
         // 静止门限：低于它不积分 ⇒ 噪声不会累积成漂移。
         if (abs(gyroRate) < RasterGlCore.GYRO_GATE) return
 
@@ -1487,7 +1496,10 @@ internal object RasterRenderer {
         val r = object : BroadcastReceiver() {
             override fun onReceive(c: Context?, i: Intent?) {
                 when (i?.action) {
-                    Intent.ACTION_SCREEN_OFF -> onScreenOff()
+                    Intent.ACTION_SCREEN_OFF -> {
+                        aodFrozen = true
+                        onScreenOff()
+                    }
                     // 灭亮屏后系统会停掉传感器，必须重新注册（空间壁纸踩过同一个坑）。
                     Intent.ACTION_SCREEN_ON -> handler?.post {
                         // 诊断（2026-11-07）：亮屏这一刻的压暗值 / 冻结状态是关键证据。
@@ -1497,6 +1509,7 @@ internal object RasterRenderer {
                         )
                         // 灭屏那一帧置的冻结必须在这里解开 —— 没有 AOD 的机型不会走 onExitAod。
                         cancelAodHoming()
+                        if (dimTarget < 0.999f) cancelDimAnim()
                         aodFrozen = false
                         unfreezeTransition()
                         reregisterSensor(c ?: ctx)
@@ -1624,40 +1637,53 @@ internal object RasterRenderer {
      * 否则 AOD 里就停在半擦状态。
      */
     fun onEnterAod(black: Float) {
-        handler?.post {
+        val h = handler ?: return
+        h.post {
             if (runningKey == null) return@post
+            val wasAodActive = aodActive
+            val clampedBlack = black.coerceIn(0f, 1f)
+            val targetDim = 1f - clampedBlack
             aodActive = true
             // 进 AOD 只画锁屏份（桌面 leash 不可见），把解锁镜像关掉
             mirrorToDesk = false
-            dim = (1f - black.coerceIn(0f, 1f))
             // 诊断（2026-11-07）：自定义 AOD 下 black=1.0 ⇒ dim=0（全黑），最容易暴露「不恢复」。
             HookRuntime.log(
-                "RASTER AOD 进入 black=${"%.2f".format(black)} dim=${"%.2f".format(dim)} " +
-                    "frozen=$aodFrozen transFrozen=$transitionFrozen",
+                "RASTER AOD 进入 black=${"%.2f".format(black)} targetDim=${"%.2f".format(targetDim)} " +
+                    "curDim=${"%.2f".format(dim)} repeat=$wasAodActive frozen=$aodFrozen transFrozen=$transitionFrozen",
             )
-            // **AOD 第一帧就要可见**（v1.20.5）：进 AOD 可能紧跟在一次解锁淡出之后
-            // （解锁 → 立刻按电源），此时 alpha 还停在 0、800ms 锁存又把复位压到 ~817ms 后
-            // ⇒ 那 817ms 里 AOD 露的是系统原壁纸。这里旁路锁存直接抬，窗口归零。
-            raiseLockedNow("进入 AOD")
-            // 景深主体同步淡出（它在窗口里，AOD 时不该留在屏上）。
-            runCatching { subjectEnterAod() }
-            if (black >= 0.99f) {
+            if (clampedBlack >= 0.99f) {
+                cancelDimAnim()
+                dimTarget = 0f
+                dim = 0f
+                raiseLockedNow("进入 AOD")
+                runCatching { subjectEnterAod() }
                 fullAod = false
                 resetRun?.let { handler?.removeCallbacks(it) }
                 resetRun = null
                 cancelAodHoming()
                 aodFrozen = true
                 resetNow("进入自定义 AOD")
+                dirty = true
+                renderIfNeeded(force = true)
             } else {
                 fullAod = true
                 resetRun?.let { handler?.removeCallbacks(it) }
                 resetRun = null
-                // 归位期间必须能画 ⇒ 先解冻，归位 tick 落地时才置 true。
-                aodFrozen = false
-                startAodHoming()
+                if (!wasAodActive) {
+                    // 首次进全屏 AOD：走与原生 `WallpaperParam` 同步的 750ms 缓启压暗曲线，
+                    // 避免 T+0ms 硬切到 0.50、T+176ms `onBrightnessChanged(0.3)` 又硬弹回 0.70。
+                    animateDim(h, targetDim, AodDimTiming.FULL_AOD_ENTER_MS, AodDimCurve.ENTER_SMOOTH)
+                    raiseLockedNow("进入 AOD")
+                    runCatching { subjectEnterAod() }
+                    // 归位期间必须能画 ⇒ 先解冻，归位 tick 落地时才置 true。
+                    aodFrozen = false
+                    startAodHoming()
+                } else {
+                    // 已在全屏 AOD 期间收到 `onBrightnessChanged`：只无缝续接新压暗目标，
+                    // 不重复抬层、不打断归位动画。
+                    animateDim(h, targetDim, AodDimTiming.FULL_AOD_RETARGET_MS, AodDimCurve.RETARGET_SMOOTH)
+                }
             }
-            dirty = true
-            renderIfNeeded(force = true)
         }
     }
 
@@ -1724,6 +1750,51 @@ internal object RasterRenderer {
         aodHomeTick = null
     }
 
+    private fun cancelDimAnim() {
+        dimGen++
+        dimTick?.let { handler?.removeCallbacks(it) }
+        dimTick = null
+    }
+
+    private fun animateDim(
+        h: Handler,
+        target: Float,
+        durationMs: Long,
+        curve: AodDimCurve,
+    ) {
+        cancelDimAnim()
+        val from = dim
+        dimTarget = target
+        if (abs(target - from) < 0.001f || durationMs <= 0L) {
+            dim = target.coerceIn(0f, 1f)
+            dirty = true
+            renderIfNeeded(force = true)
+            return
+        }
+        val gen = dimGen
+        val t0 = SystemClock.elapsedRealtime()
+        val tick = object : Runnable {
+            override fun run() {
+                if (gen != dimGen) return
+                if (runningKey == null) {
+                    dimTick = null
+                    return
+                }
+                val t = ((SystemClock.elapsedRealtime() - t0).toFloat() / durationMs)
+                    .coerceIn(0f, 1f)
+                val next = AodDimTiming.stepValue(from, target, t, curve)
+                if (abs(next - dim) >= 1e-4f || t >= 1f) {
+                    dim = next
+                    dirty = true
+                    renderIfNeeded(force = true)
+                }
+                if (t < 1f) h.postDelayed(this, 16L) else dimTick = null
+            }
+        }
+        dimTick = tick
+        h.post(tick)
+    }
+
     /**
      * 退出 AOD（回锁屏）：解冻 + 压暗复位 + **重注册传感器** + 补一帧。
      *
@@ -1736,6 +1807,8 @@ internal object RasterRenderer {
             aodActive = false
             // 归位没跑完就退出 ⇒ 作废，别让它的 tick 落地又把自己冻回去。
             cancelAodHoming()
+            cancelDimAnim()
+            dimTarget = 1f
             aodFrozen = false
             unfreezeTransition()
             dim = 1f
@@ -1795,7 +1868,9 @@ internal object RasterRenderer {
             // **不会**调 `doWallpaperBlackAnim(show=true)` ⇒ `onExitAod()` 不执行 ⇒
             // `dim` 停在 AOD 的 0.5。必须在这里无条件复位（2026-11-05 真机问题二）。
             // 放在所有分支之前：仅桌面档、共用 leash、镜像都要复位。
-            val hadDim = dim < 0.999f
+            val hadDim = dim < 0.999f || dimTick != null
+            cancelDimAnim()
+            dimTarget = 1f
             if (hadDim) {
                 dim = 1f
                 dirty = true

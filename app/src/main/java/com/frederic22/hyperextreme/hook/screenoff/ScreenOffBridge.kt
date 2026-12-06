@@ -22,6 +22,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import android.view.Choreographer
 import android.view.Display
@@ -47,7 +48,6 @@ import com.frederic22.hyperextreme.screenoff.ScreenOffZone
 import com.frederic22.hyperextreme.vivo.VivoPresetStore
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
-import java.lang.ref.WeakReference
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 import java.util.concurrent.Executors
@@ -97,6 +97,69 @@ internal class PullFailureLogThrottle(private val minIntervalMs: Long = 15_000L)
     }
 }
 
+internal enum class PostSleepDismissMode {
+    /** 关闭 AOD（`doze_always_on == 0`）：系统直接断屏 `STATE_OFF`，收到 `ACTION_SCREEN_OFF` / `STATE_OFF` 立即硬撤。 */
+    IMMEDIATE_ON_SCREEN_OFF,
+
+    /** 原生 AOD 开启或状态未知：跨过 `ACTION_SCREEN_OFF` 与瞬态 `STATE_OFF`，待进入 `STATE_DOZE / STATE_DOZE_SUSPEND` 后平滑淡出。 */
+    WAIT_DOZE_THEN_FADE,
+}
+
+internal data class PostSleepDismissPolicy(
+    val mode: PostSleepDismissMode,
+    val coverDelayMs: Long = 0L,
+    val allowEarlyFinishHook: Boolean = false,
+)
+
+internal enum class WaitDozeHoldAction {
+    KEEP_WAITING,
+    ENTER_DOZE_FADE,
+    SILENT_DISMISS_STABLE_OFF,
+    TIMEOUT_FADE,
+}
+
+/**
+ * `WAIT_DOZE_THEN_FADE` 轮询收敛判定器（独立抽离便于单测）：
+ * - 观测到 `STATE_DOZE / STATE_DOZE_SUSPEND`：立即进入原生 AOD 平滑淡出流程；
+ * - 连续观测到 `Display.STATE_OFF` 稳定达到 `stableOffThresholdMs`（默认 `700ms`）且未进入 DOZE
+ *   （口袋距离传感器遮挡或点按息屏直接断屏）：提前静默撤层释放黑幕窗口，不必强等 `2200ms` 超时；
+ * - 中途若脱离 `STATE_OFF`（如回到 `STATE_ON` / `STATE_UNKNOWN`），重置连续 `STATE_OFF` 起点；
+ * - 超过 `maxHoldMs`（默认 `2200ms`）兜底走淡出收口。
+ */
+internal class WaitDozeHoldTracker(
+    private val holdStartUptimeMs: Long,
+    private val stableOffThresholdMs: Long = STABLE_STATE_OFF_DISMISS_MS,
+    private val maxHoldMs: Long = 2_200L,
+) {
+    private var continuousOffSinceMs: Long = -1L
+
+    fun evaluate(displayState: Int?, nowUptimeMs: Long): WaitDozeHoldAction {
+        if (displayState == Display.STATE_DOZE || displayState == Display.STATE_DOZE_SUSPEND) {
+            continuousOffSinceMs = -1L
+            return WaitDozeHoldAction.ENTER_DOZE_FADE
+        }
+        if (displayState == Display.STATE_OFF) {
+            if (continuousOffSinceMs < 0L) {
+                continuousOffSinceMs = nowUptimeMs
+            }
+            if (nowUptimeMs - continuousOffSinceMs >= stableOffThresholdMs) {
+                return WaitDozeHoldAction.SILENT_DISMISS_STABLE_OFF
+            }
+        } else {
+            continuousOffSinceMs = -1L
+        }
+        return if (nowUptimeMs - holdStartUptimeMs >= maxHoldMs) {
+            WaitDozeHoldAction.TIMEOUT_FADE
+        } else {
+            WaitDozeHoldAction.KEEP_WAITING
+        }
+    }
+
+    companion object {
+        const val STABLE_STATE_OFF_DISMISS_MS = 700L
+    }
+}
+
 /**
  * 幂等单次睡眠放行包装器：保证无论正常播完、总超时保险丝、挂窗失败还是中途停用，
  * 被接管的 `goToSleep` 最多且必被执行一次（主动唤醒取消时则不触发）。
@@ -125,9 +188,25 @@ internal class ScreenOffSessionGate {
     private var tokenSeq = 0L
     private var activeReqId = 0L
     private var cancelled = false
+    private val revokedReqIds = LinkedHashSet<Long>(32)
+
+    private fun recordRevokedLocked(reqId: Long) {
+        if (reqId <= 0L) return
+        revokedReqIds.remove(reqId)
+        revokedReqIds.add(reqId)
+        while (revokedReqIds.size > 32) {
+            val oldest = revokedReqIds.iterator().next()
+            revokedReqIds.remove(oldest)
+        }
+    }
+
+    fun isPowerKeyReqRevoked(reqId: Long): Boolean = synchronized(lock) {
+        reqId > 0L && revokedReqIds.contains(reqId)
+    }
 
     fun tryBegin(powerKeyReqId: Long = 0L): Long? = synchronized(lock) {
         if (active) return null
+        if (powerKeyReqId > 0L && revokedReqIds.contains(powerKeyReqId)) return null
         active = true
         cancelled = false
         tokenSeq++
@@ -146,6 +225,7 @@ internal class ScreenOffSessionGate {
     /** 主动亮屏/解锁或停用中断：立即推进会话代次并标为已取消。 */
     fun cancelAll(): Boolean = synchronized(lock) {
         val wasActive = active
+        if (activeReqId > 0L) recordRevokedLocked(activeReqId)
         tokenSeq++
         cancelled = true
         active = false
@@ -153,9 +233,15 @@ internal class ScreenOffSessionGate {
         wasActive
     }
 
-    /** 按 `reqId` 精确取消：仅当当前活跃会话绑定了相同 `reqId` 时才生效，忽略过期旧取消。 */
+    /**
+     * 按 `reqId` 精确取消：
+     * - 无条件登记 `reqId` 为已撤销，确保迟到/乱序的 `ACTION_POWER_KEY_SLEEP(reqId)` 被拒绝；
+     * - 仅当当前活跃会话绑定了相同 `reqId` 时才打断当前会话并返回 `true`。
+     */
     fun cancelMatchingReqId(reqId: Long): Boolean = synchronized(lock) {
-        if (reqId <= 0L || !active || activeReqId != reqId) return false
+        if (reqId <= 0L) return false
+        recordRevokedLocked(reqId)
+        if (!active || activeReqId != reqId) return false
         tokenSeq++
         cancelled = true
         active = false
@@ -625,6 +711,7 @@ internal object ScreenOffBridge {
     private const val COMPAT_POST_END_HOLD_MAX_MS = 2200L
     private const val DYNAMIC_AOD_INTRO_SKIP_WINDOW_MS = 2500L
     private const val ALIVE_PHOTO_AOD_COVER_DELAY_MS = 350L
+    private const val FULL_AOD_COVER_DELAY_MS = 900L
     private const val COMPAT_FADEOUT_DURATION_MS = 220L
     private const val CLS_DOUBLE_TAP = "com.android.keyguard.DoubleTapHelper"
     private const val CLS_TOGGLE_CONTROLLER = "com.android.systemui.statusbar.ToggleManagerController"
@@ -639,6 +726,12 @@ internal object ScreenOffBridge {
 
     private val installed = AtomicBoolean(false)
     private val receiversRegistered = AtomicBoolean(false)
+    private val receiverRegLock = Any()
+    private var cfgRxRegistered = false
+    private var displayListenerRegistered = false
+    private var screenRxRegistered = false
+    private var powerKeyRxRegistered = false
+    private var coexistListenerRegistered = false
     private val initialPullRunning = AtomicBoolean(false)
     @Volatile
     private var initialPullSucceeded = false
@@ -654,8 +747,6 @@ internal object ScreenOffBridge {
         },
     )
     private val doubleTapTracker = DoubleTapTracker()
-    private val fullAodManagerRef = AtomicReference<WeakReference<Any>?>(null)
-    private val dozeHostInjectorRef = AtomicReference<WeakReference<Any>?>(null)
 
     private val tapMonitorLock = Any()
     @Volatile
@@ -751,10 +842,10 @@ internal object ScreenOffBridge {
                 hooked++
             }
         }
-        val aodHooks = installAodSuppressionHooks(module, loader)
+        val aodHooks = installAodReadOnlyObservers(module, loader)
         val tapHooks = installTapTrackingHooks(module, loader)
         logDiag(
-            "ScreenOff(sysui): PowerManager#goToSleep 已挂接 $hooked 个重载，AOD 内存屏蔽挂接 $aodHooks 处，双击坐标观察挂接 $tapHooks 处",
+            "ScreenOff(sysui): PowerManager#goToSleep 已挂接 $hooked 个重载，AOD 只读观察挂接 $aodHooks 处，双击坐标观察挂接 $tapHooks 处",
         )
     }
 
@@ -1101,56 +1192,16 @@ internal object ScreenOffBridge {
     }
 
     /**
-     * 纯内存 AOD 分流屏蔽（绝不修改 `Settings.Secure.doze_always_on` 与 `com.miui.aod.AODView` 属性，
-     * 取消应用或切到 Alive / Alive 动态 / Infinity 时 0ms 无痕恢复）：
+     * 纯只读原生 AOD 观察点（零篡改系统 AOD 状态机，不拦截 `fullAodEnable` / `alwaysOnEnabled` / `setDozeScreenState` 参数）：
      *
-     * 1. 全屏息屏壁纸（Full AOD）2 处纯查询：只要熄屏特效生效且未互斥即返回 `false`；
-     * 2. 普通息屏时钟（Normal AOD）2 处纯无状态拦截：仅当「显示熄屏时钟」关闭（`!showAodClock`）时生效：
-     *    - `AmbientDisplayConfiguration#alwaysOnEnabled(int)` 返回 `false`；
-     *    - `DreamService#setDozeScreenState(int)` 仅把 `STATE_DOZE` / `STATE_DOZE_SUSPEND` 压成 `STATE_OFF`，
-     *      绝不触碰 `STATE_ON` 等正常亮屏状态。
+     * 1. `DreamService#setDozeScreenState(int)`：纯只读监听首次进入 `STATE_DOZE / STATE_DOZE_SUSPEND` 的精确锚点，
+     *    触发黑幕 `OverlayView` 按策略延迟/平滑淡出，绝不修改原入参；
+     * 2. `DozeServicePluginImpl#dealWithDoAnimationToAodFinishMsg`：可选早期收敛锚点，全屏 AOD 或 Alive 照片兼容模式下
+     *    可在系统 AOD 入场动画收口时提前启动 220ms 淡出。
      */
     @android.annotation.SuppressLint("BlockedPrivateApi", "PrivateApi")
-    private fun installAodSuppressionHooks(module: XposedModule, loader: ClassLoader): Int {
+    private fun installAodReadOnlyObservers(module: XposedModule, loader: ClassLoader): Int {
         var count = 0
-        runCatching {
-            val cls = Class.forName("com.android.keyguard.fullaod.MiuiFullAodManager", false, loader)
-            val m = cls.getDeclaredMethod("fullAodEnable")
-            m.isAccessible = true
-            module.hook(m).intercept(object : XposedInterface.Hooker {
-                override fun intercept(chain: XposedInterface.Chain): Any? {
-                    chain.getThisObject()?.let { fullAodManagerRef.set(WeakReference(it)) }
-                    if (shouldSuppressFullAod()) return false
-                    return chain.proceed()
-                }
-            })
-            count++
-        }
-        runCatching {
-            val cls = Class.forName("com.android.keyguard.injector.DozeServiceHostInjector", false, loader)
-            val m = cls.getDeclaredMethod("isCurrentScreenFullAodEnabled")
-            m.isAccessible = true
-            module.hook(m).intercept(object : XposedInterface.Hooker {
-                override fun intercept(chain: XposedInterface.Chain): Any? {
-                    chain.getThisObject()?.let { dozeHostInjectorRef.set(WeakReference(it)) }
-                    if (shouldSuppressFullAod()) return false
-                    return chain.proceed()
-                }
-            })
-            count++
-        }
-        runCatching {
-            val cls = Class.forName("android.hardware.display.AmbientDisplayConfiguration", false, loader)
-            val m = cls.getDeclaredMethod("alwaysOnEnabled", Int::class.javaPrimitiveType)
-            m.isAccessible = true
-            module.hook(m).intercept(object : XposedInterface.Hooker {
-                override fun intercept(chain: XposedInterface.Chain): Any? {
-                    if (shouldSuppressNormalAod()) return false
-                    return chain.proceed()
-                }
-            })
-            count++
-        }
         runCatching {
             val cls = Class.forName("android.service.dreams.DreamService", false, loader)
             val m = cls.getDeclaredMethod("setDozeScreenState", Int::class.javaPrimitiveType)
@@ -1159,10 +1210,6 @@ internal object ScreenOffBridge {
                 override fun intercept(chain: XposedInterface.Chain): Any? {
                     val state = chain.getArgs().firstOrNull() as? Int
                     if (state == Display.STATE_DOZE || state == Display.STATE_DOZE_SUSPEND) {
-                        if (shouldSuppressNormalAod()) {
-                            return chain.proceed(arrayOf<Any?>(Display.STATE_OFF))
-                        }
-                        // 兼容动态壁纸模式：捕获切入 DOZE 精确锚点，触发黑幕 OverlayView 遮盖/淡出
                         player?.onDozeScreenStateEntered(state)
                     }
                     return chain.proceed()
@@ -1170,7 +1217,6 @@ internal object ScreenOffBridge {
             })
             count++
         }
-        // 可选早期收敛锚点：若 DozeServicePluginImpl 在当前 ClassLoader 可见则挂接 dealWithDoAnimationToAodFinishMsg
         runCatching {
             val cls = Class.forName("com.miui.aod.DozeServicePluginImpl", false, loader)
             val m = cls.declaredMethods.firstOrNull { it.name == "dealWithDoAnimationToAodFinishMsg" }
@@ -1188,44 +1234,6 @@ internal object ScreenOffBridge {
         return count
     }
 
-    /**
-     * 当熄屏特效启用/停用或 `showAodClock` 变化导致 AOD 抑制状态切换时，
-     * 主动通知 HyperOS 4 缓存态管理类重算，消除 `mIsFullAod` / `mFullAodEnable` 粘滞。
-     */
-    private fun refreshSystemAodStateAsync(reason: String) {
-        Handler(Looper.getMainLooper()).post {
-            var fullRefreshed = false
-            var hostRefreshed = false
-            fullAodManagerRef.get()?.get()?.let { mgr ->
-                fullRefreshed = runCatching {
-                    val m = mgr.javaClass.getDeclaredMethod("updateFullAodEnable")
-                    m.isAccessible = true
-                    m.invoke(mgr)
-                    true
-                }.getOrDefault(false)
-            }
-            dozeHostInjectorRef.get()?.get()?.let { host ->
-                val ok1 = runCatching {
-                    val m = host.javaClass.getDeclaredMethod("updateDozeAfterScreenOffWhenInteractive")
-                    m.isAccessible = true
-                    m.invoke(host)
-                    true
-                }.getOrDefault(false)
-                val ok2 = runCatching {
-                    val m = host.javaClass.getDeclaredMethod("updateScreenOffNeedFullAodAnimStateInternal")
-                    m.isAccessible = true
-                    m.invoke(host)
-                    true
-                }.getOrDefault(false)
-                hostRefreshed = ok1 || ok2
-            }
-            logDiag(
-                "ScreenOff(sysui): 刷新系统 AOD 缓存($reason) fullAodMgr=$fullRefreshed host=$hostRefreshed " +
-                    "suppressFull=${shouldSuppressFullAod()} suppressNormal=${shouldSuppressNormalAod()}",
-            )
-        }
-    }
-
     private fun resolvePowerManager(): PowerManager? {
         cachedPowerManager?.let { return it }
         val pm = runCatching {
@@ -1234,6 +1242,57 @@ internal object ScreenOffBridge {
         if (pm != null) cachedPowerManager = pm
         return pm
     }
+
+    /**
+     * 播完熄屏特效并释放原生 `goToSleep` 后的 `OverlayView` 撤层/淡出策略（纯逻辑，独立抽离便于单测）：
+     * - 关 AOD（`dozeAlwaysOn == false`）：系统直接硬件断电 `STATE_OFF`，收到 `ACTION_SCREEN_OFF` / `STATE_OFF` 立即硬撤；
+     * - 普通 AOD（`dozeAlwaysOn == true && fullScreenAodOn == false`）：跨过瞬态 `STATE_OFF`，等切入 `DOZE` 后淡出；
+     *   其中 Alive 照片受零触碰红线约束，切入 `DOZE` 后先遮盖 350ms（可被 `dealWithDoAnimationToAodFinishMsg` 提前收口）；
+     * - 全屏 AOD（`dozeAlwaysOn == true && fullScreenAodOn == true`）：不篡改系统全屏 AOD 动画，全程以黑幕盖住
+     *   锁屏压暗/缩放过渡，待进入 `DOZE` 后至少遮盖 900ms 再 220ms 淡出。提前收口回调不得打断这段最短遮盖，
+     *   避免黑幕早于原生全屏 AOD 压暗结束而露出亮度跳变；
+     * - 读取 `Settings.Secure` 异常（`dozeAlwaysOn == null`）：保守走等待 `DOZE` 淡出 + 超时保险丝兜底。
+     */
+    internal fun resolvePostSleepDismissPolicy(
+        dozeAlwaysOn: Boolean?,
+        fullScreenAodOn: Boolean?,
+        activeCompatChain: String?,
+    ): PostSleepDismissPolicy = when (dozeAlwaysOn) {
+        false -> PostSleepDismissPolicy(mode = PostSleepDismissMode.IMMEDIATE_ON_SCREEN_OFF)
+        true -> when {
+            fullScreenAodOn == true -> PostSleepDismissPolicy(
+                mode = PostSleepDismissMode.WAIT_DOZE_THEN_FADE,
+                coverDelayMs = FULL_AOD_COVER_DELAY_MS,
+                allowEarlyFinishHook = true,
+            )
+            activeCompatChain == "Alive" -> PostSleepDismissPolicy(
+                mode = PostSleepDismissMode.WAIT_DOZE_THEN_FADE,
+                coverDelayMs = ALIVE_PHOTO_AOD_COVER_DELAY_MS,
+                allowEarlyFinishHook = true,
+            )
+            else -> PostSleepDismissPolicy(
+                mode = PostSleepDismissMode.WAIT_DOZE_THEN_FADE,
+                coverDelayMs = 0L,
+                allowEarlyFinishHook = false,
+            )
+        }
+        null -> PostSleepDismissPolicy(
+            mode = PostSleepDismissMode.WAIT_DOZE_THEN_FADE,
+            coverDelayMs = if (activeCompatChain == "Alive") ALIVE_PHOTO_AOD_COVER_DELAY_MS else 0L,
+            allowEarlyFinishHook = activeCompatChain == "Alive",
+        )
+    }
+
+    /** 严格解析 `Settings.Secure` 布尔值：仅 `"0"` / `"1"` 返回确定值，键缺失或不可解析返回 `null`（走保守等待）。 */
+    internal fun parseSecureBoolOrNull(raw: String?): Boolean? = when (raw?.trim()) {
+        "1" -> true
+        "0" -> false
+        else -> null
+    }
+
+    private fun readSecureBoolOrNull(ctx: Context, key: String): Boolean? = runCatching {
+        parseSecureBoolOrNull(Settings.Secure.getString(ctx.contentResolver, key))
+    }.getOrNull()
 
     /** 纯逻辑生效门控（独立抽离便于单测）。 */
     internal fun isEffectAllowedForConfig(
@@ -1249,45 +1308,12 @@ internal object ScreenOffBridge {
         return true
     }
 
-    /**
-     * 纯逻辑普通 AOD 抑制分流（独立抽离便于单测）：
-     * 兼容动态壁纸运行时（`compatDynamicWallpaper && activeDynamicChain != null`），
-     * 强制返回 `false`，绝不把 `STATE_DOZE_SUSPEND` 压成 `STATE_OFF`，放行动态壁纸息屏态与息屏时钟。
-     */
-    internal fun shouldSuppressNormalAodForConfig(
-        cfg: ScreenOffConfig,
-        effectAllowed: Boolean,
-        activeDynamicChain: String?,
-    ): Boolean {
-        val compatDynamicActive = cfg.compatDynamicWallpaper && activeDynamicChain != null
-        return effectAllowed && !cfg.showAodClock && !compatDynamicActive
-    }
-
-    /** 统一生效门控：`goToSleep` 动画与全屏 AOD 内存屏蔽共用（含省电模式 `respectLpm` 门控与兼容分流）。 */
+    /** 统一生效门控（含省电模式 `respectLpm`、音乐锁屏让路与动态壁纸互斥/兼容分流）。 */
     private fun isEffectAllowedNow(cfg: ScreenOffConfig, pm: PowerManager?): Boolean =
         isEffectAllowedForConfig(
             cfg = cfg,
             isPowerSaveMode = pm?.isPowerSaveMode == true,
             musicCoverOn = Coexist.musicCoverOn || Coexist.isCoverActiveRaw(),
-            activeDynamicChain = activeConflictingChain(),
-        )
-
-    private fun isCompatDynamicActive(cfg: ScreenOffConfig = currentConfig): Boolean =
-        cfg.compatDynamicWallpaper && activeConflictingChain() != null
-
-    /**
-     * 全屏 AOD 抑制：兼容动态壁纸运行时保持 `true`，压住系统原生全屏 AOD 熄屏过渡避免与熄屏特效抢画面。
-     */
-    private fun shouldSuppressFullAod(): Boolean =
-        isEffectAllowedNow(currentConfig, resolvePowerManager())
-
-    /**
-     * 普通 AOD 抑制：兼容动态壁纸运行时强制 `false`，放行 `STATE_DOZE_SUSPEND` 与息屏时钟。
-     */
-    private fun shouldSuppressNormalAod(): Boolean =
-        shouldSuppressNormalAodForConfig(
-            cfg = currentConfig,
-            effectAllowed = shouldSuppressFullAod(),
             activeDynamicChain = activeConflictingChain(),
         )
 
@@ -1307,20 +1333,13 @@ internal object ScreenOffBridge {
     }
 
     private fun applySnapshotSerialized(encoded: String, gen: Long, seq: Long, source: String) {
-        val prevSuppressFull = shouldSuppressFullAod()
-        val prevSuppressNormal = shouldSuppressNormalAod()
         val updated = ScreenOffConfig.decode(encoded)
         currentConfig = updated
         initialPullSucceeded = true
-        val nextSuppressFull = shouldSuppressFullAod()
-        val nextSuppressNormal = shouldSuppressNormalAod()
         logDiag(
-            "ScreenOff(sysui): 配置已更新($source) gen=$gen seq=$seq enabled=${updated.enabled} fx=${updated.effectKey} rnd=${updated.randomEffect} zn=${updated.zone} dur=${updated.durationMs}ms aodclk=${updated.showAodClock}",
+            "ScreenOff(sysui): 配置已更新($source) gen=$gen seq=$seq enabled=${updated.enabled} fx=${updated.effectKey} rnd=${updated.randomEffect} zn=${updated.zone} dur=${updated.durationMs}ms compat=${updated.compatDynamicWallpaper}",
         )
         syncTapMonitorState()
-        if (prevSuppressFull != nextSuppressFull || prevSuppressNormal != nextSuppressNormal) {
-            refreshSystemAodStateAsync(source)
-        }
         if (!isEffectAllowedNow(updated, resolvePowerManager())) {
             player?.abortAndReleaseSleep("config-disabled-or-conflict")
         }
@@ -1329,155 +1348,175 @@ internal object ScreenOffBridge {
     private fun ensureReceiversRegistered() {
         if (receiversRegistered.get()) return
         val ctx = HookRuntime.appContext() ?: return
-        if (!receiversRegistered.compareAndSet(false, true)) return
-
-        runCatching {
-            val cfgRx = object : BroadcastReceiver() {
-                override fun onReceive(context: Context?, intent: Intent?) {
-                    if (!isTrustedModuleSender(this)) return
-                    if (intent?.action != VivoPresetStore.ACTION_SCREENOFF_CONFIG) return
-                    val encoded = intent.getStringExtra(VivoPresetStore.EXTRA_SCREENOFF_CFG)
-                    val gen = intent.getLongExtra(VivoPresetStore.EXTRA_PROCESS_GEN, 0L)
-                    val seq = intent.getLongExtra(VivoPresetStore.EXTRA_SNAPSHOT_SEQ, 0L)
-                    applySnapshot(encoded, gen, seq, "broadcast")
-                }
-            }
-            ctx.registerReceiver(
-                cfgRx,
-                IntentFilter(VivoPresetStore.ACTION_SCREENOFF_CONFIG),
-                VivoPresetStore.PERM_VIVO_BRIDGE,
-                null,
-                Context.RECEIVER_EXPORTED,
-            )
-
+        synchronized(receiverRegLock) {
+            if (receiversRegistered.get()) return
             val displayManager = runCatching { ctx.getSystemService(DisplayManager::class.java) }.getOrNull()
             runCatching {
-                val initState = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.state
-                if (initState != null && initState != Display.STATE_ON && initState != Display.STATE_UNKNOWN) {
-                    lastNonOnDisplayState = initState
-                }
-                displayManager?.registerDisplayListener(
-                    object : DisplayManager.DisplayListener {
-                        override fun onDisplayAdded(displayId: Int) = Unit
-                        override fun onDisplayRemoved(displayId: Int) = Unit
-                        override fun onDisplayChanged(displayId: Int) {
-                            if (displayId != Display.DEFAULT_DISPLAY) return
-                            val st = runCatching {
-                                displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.state
-                            }.getOrNull() ?: return
-                            if (st != Display.STATE_ON && st != Display.STATE_UNKNOWN) {
-                                lastNonOnDisplayState = st
-                            }
+                if (!cfgRxRegistered) {
+                    val cfgRx = object : BroadcastReceiver() {
+                        override fun onReceive(context: Context?, intent: Intent?) {
+                            if (!isTrustedModuleSender(this)) return
+                            if (intent?.action != VivoPresetStore.ACTION_SCREENOFF_CONFIG) return
+                            val encoded = intent.getStringExtra(VivoPresetStore.EXTRA_SCREENOFF_CFG)
+                            val gen = intent.getLongExtra(VivoPresetStore.EXTRA_PROCESS_GEN, 0L)
+                            val seq = intent.getLongExtra(VivoPresetStore.EXTRA_SNAPSHOT_SEQ, 0L)
+                            applySnapshot(encoded, gen, seq, "broadcast")
                         }
-                    },
-                    snapshotHandler,
-                )
-            }
+                    }
+                    ctx.registerReceiver(
+                        cfgRx,
+                        IntentFilter(VivoPresetStore.ACTION_SCREENOFF_CONFIG),
+                        VivoPresetStore.PERM_VIVO_BRIDGE,
+                        null,
+                        Context.RECEIVER_EXPORTED,
+                    )
+                    cfgRxRegistered = true
+                }
 
-            val screenRx = object : BroadcastReceiver() {
-                override fun onReceive(context: Context?, intent: Intent?) {
-                    when (intent?.action) {
-                        Intent.ACTION_SCREEN_OFF -> {
-                            runCatching {
-                                val st = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.state
-                                if (st != null && st != Display.STATE_ON && st != Display.STATE_UNKNOWN) {
-                                    lastNonOnDisplayState = st
+                if (!displayListenerRegistered && displayManager != null) {
+                    runCatching {
+                        val initState = displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.state
+                        if (initState != null && initState != Display.STATE_ON && initState != Display.STATE_UNKNOWN) {
+                            lastNonOnDisplayState = initState
+                        }
+                        displayManager.registerDisplayListener(
+                            object : DisplayManager.DisplayListener {
+                                override fun onDisplayAdded(displayId: Int) = Unit
+                                override fun onDisplayRemoved(displayId: Int) = Unit
+                                override fun onDisplayChanged(displayId: Int) {
+                                    if (displayId != Display.DEFAULT_DISPLAY) return
+                                    val st = runCatching {
+                                        displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.state
+                                    }.getOrNull() ?: return
+                                    if (st != Display.STATE_ON && st != Display.STATE_UNKNOWN) {
+                                        lastNonOnDisplayState = st
+                                    }
+                                }
+                            },
+                            snapshotHandler,
+                        )
+                        displayListenerRegistered = true
+                    }
+                }
+
+                if (!screenRxRegistered) {
+                    val screenRx = object : BroadcastReceiver() {
+                        override fun onReceive(context: Context?, intent: Intent?) {
+                            when (intent?.action) {
+                                Intent.ACTION_SCREEN_OFF -> {
+                                    runCatching {
+                                        val st = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.state
+                                        if (st != null && st != Display.STATE_ON && st != Display.STATE_UNKNOWN) {
+                                            lastNonOnDisplayState = st
+                                        }
+                                    }
+                                    SpatialAod.onScreenOffObserved()
+                                    syncTapMonitorState(forceScreenOff = true)
+                                    player?.onSystemScreenOff()
+                                }
+                                Intent.ACTION_SCREEN_ON -> {
+                                    clearScreenOffFxFinished()
+                                    player?.cancelOnWakeUp()
+                                    SpatialAod.onScreenOnObserved(
+                                        ctx = context ?: ctx,
+                                        lastNonOnDisplayState = lastNonOnDisplayState,
+                                    )
+                                    syncTapMonitorState(forceScreenOff = false)
+                                    if (shouldTriggerInitialPullOnSystemAction(intent.action)) {
+                                        triggerInitialConfigPullAsync("screen-on")
+                                    }
+                                }
+                                Intent.ACTION_USER_PRESENT -> {
+                                    clearScreenOffFxFinished()
+                                    player?.cancelOnWakeUp()
+                                    SpatialAod.onUnlockObserved()
+                                    syncTapMonitorState(forceScreenOff = false)
+                                    if (shouldTriggerInitialPullOnSystemAction(intent.action)) {
+                                        triggerInitialConfigPullAsync("user-present")
+                                    }
+                                }
+                                Intent.ACTION_USER_UNLOCKED -> {
+                                    if (shouldTriggerInitialPullOnSystemAction(intent.action)) {
+                                        triggerInitialConfigPullAsync("user-unlocked")
+                                    }
                                 }
                             }
-                            SpatialAod.onScreenOffObserved()
-                            syncTapMonitorState(forceScreenOff = true)
-                            player?.onSystemScreenOff()
                         }
-                        Intent.ACTION_SCREEN_ON -> {
-                            clearScreenOffFxFinished()
-                            player?.cancelOnWakeUp()
-                            SpatialAod.onScreenOnObserved(
-                                ctx = context ?: ctx,
-                                lastNonOnDisplayState = lastNonOnDisplayState,
-                                suppressFullAod = shouldSuppressFullAod(),
-                            )
-                            syncTapMonitorState(forceScreenOff = false)
-                            if (shouldTriggerInitialPullOnSystemAction(intent.action)) {
-                                triggerInitialConfigPullAsync("screen-on")
+                    }
+                    val screenFilter = IntentFilter().apply {
+                        addAction(Intent.ACTION_SCREEN_OFF)
+                        addAction(Intent.ACTION_SCREEN_ON)
+                        addAction(Intent.ACTION_USER_PRESENT)
+                        addAction(Intent.ACTION_USER_UNLOCKED)
+                    }
+                    ctx.registerReceiver(screenRx, screenFilter, Context.RECEIVER_EXPORTED)
+                    screenRxRegistered = true
+                }
+
+                if (!powerKeyRxRegistered) {
+                    // 接收来自 system_server（PowerKeyScreenOffHook）的物理电源键短按移交与中途取消广播
+                    val powerKeyRx = object : BroadcastReceiver() {
+                        override fun onReceive(context: Context?, intent: Intent?) {
+                            if (Build.VERSION.SDK_INT >= 34) {
+                                val uid = runCatching { sentFromUid }.getOrDefault(-1)
+                                val sender = runCatching { sentFromPackage }.getOrNull()
+                                    ?: intent?.let { readIntentSender(it) }
+                                if (!PowerKeyBridgeProtocol.isTrustedSystemServerSender(uid, sender)) return
                             }
-                        }
-                        Intent.ACTION_USER_PRESENT -> {
-                            clearScreenOffFxFinished()
-                            player?.cancelOnWakeUp()
-                            SpatialAod.onUnlockObserved()
-                            syncTapMonitorState(forceScreenOff = false)
-                            if (shouldTriggerInitialPullOnSystemAction(intent.action)) {
-                                triggerInitialConfigPullAsync("user-present")
-                            }
-                        }
-                        Intent.ACTION_USER_UNLOCKED -> {
-                            if (shouldTriggerInitialPullOnSystemAction(intent.action)) {
-                                triggerInitialConfigPullAsync("user-unlocked")
+                            when (intent?.action) {
+                                PowerKeyBridgeProtocol.ACTION_POWER_KEY_SLEEP -> {
+                                    val reqId = intent.getLongExtra(PowerKeyBridgeProtocol.EXTRA_REQ_ID, -1L)
+                                    val flags = intent.getIntExtra(PowerKeyBridgeProtocol.EXTRA_FLAGS, 0)
+                                    handlePowerKeySleepHandoff(ctx, reqId, flags)
+                                }
+                                PowerKeyBridgeProtocol.ACTION_POWER_KEY_CANCEL -> {
+                                    val reqId = intent.getLongExtra(PowerKeyBridgeProtocol.EXTRA_REQ_ID, -1L)
+                                    if (player?.cancelByPowerKeyReqId(reqId) == true) {
+                                        clearScreenOffFxFinished()
+                                    }
+                                }
                             }
                         }
                     }
-                }
-            }
-            val screenFilter = IntentFilter().apply {
-                addAction(Intent.ACTION_SCREEN_OFF)
-                addAction(Intent.ACTION_SCREEN_ON)
-                addAction(Intent.ACTION_USER_PRESENT)
-                addAction(Intent.ACTION_USER_UNLOCKED)
-            }
-            ctx.registerReceiver(screenRx, screenFilter, Context.RECEIVER_EXPORTED)
-
-            // 接收来自 system_server（PowerKeyScreenOffHook）的物理电源键短按移交与中途取消广播
-            val powerKeyRx = object : BroadcastReceiver() {
-                override fun onReceive(context: Context?, intent: Intent?) {
-                    if (Build.VERSION.SDK_INT >= 34) {
-                        val uid = runCatching { sentFromUid }.getOrDefault(-1)
-                        val sender = runCatching { sentFromPackage }.getOrNull()
-                            ?: intent?.let { readIntentSender(it) }
-                        if (!PowerKeyBridgeProtocol.isTrustedSystemServerSender(uid, sender)) return
+                    val powerKeyFilter = IntentFilter().apply {
+                        addAction(PowerKeyBridgeProtocol.ACTION_POWER_KEY_SLEEP)
+                        addAction(PowerKeyBridgeProtocol.ACTION_POWER_KEY_CANCEL)
                     }
-                    when (intent?.action) {
-                        PowerKeyBridgeProtocol.ACTION_POWER_KEY_SLEEP -> {
-                            val reqId = intent.getLongExtra(PowerKeyBridgeProtocol.EXTRA_REQ_ID, -1L)
-                            val flags = intent.getIntExtra(PowerKeyBridgeProtocol.EXTRA_FLAGS, 0)
-                            handlePowerKeySleepHandoff(ctx, reqId, flags)
-                        }
-                        PowerKeyBridgeProtocol.ACTION_POWER_KEY_CANCEL -> {
-                            val reqId = intent.getLongExtra(PowerKeyBridgeProtocol.EXTRA_REQ_ID, -1L)
-                            if (player?.cancelByPowerKeyReqId(reqId) == true) {
-                                clearScreenOffFxFinished()
-                            }
+                    ctx.registerReceiver(
+                        powerKeyRx,
+                        powerKeyFilter,
+                        PowerKeyBridgeProtocol.PERM_SYSTEM_UI_BRIDGE,
+                        null,
+                        Context.RECEIVER_EXPORTED,
+                    )
+                    powerKeyRxRegistered = true
+                }
+
+                if (!coexistListenerRegistered) {
+                    Coexist.addListener {
+                        if (Coexist.musicCoverOn) {
+                            player?.abortAndReleaseSleep("music-cover")
                         }
                     }
+                    coexistListenerRegistered = true
                 }
-            }
-            val powerKeyFilter = IntentFilter().apply {
-                addAction(PowerKeyBridgeProtocol.ACTION_POWER_KEY_SLEEP)
-                addAction(PowerKeyBridgeProtocol.ACTION_POWER_KEY_CANCEL)
-            }
-            ctx.registerReceiver(
-                powerKeyRx,
-                powerKeyFilter,
-                PowerKeyBridgeProtocol.PERM_SYSTEM_UI_BRIDGE,
-                null,
-                Context.RECEIVER_EXPORTED,
-            )
 
-            Coexist.addListener {
-                if (Coexist.musicCoverOn) {
-                    player?.abortAndReleaseSleep("music-cover")
+                runCatching {
+                    val vc = ViewConfiguration.get(ctx)
+                    doubleTapTracker.updateSlops(vc.scaledTouchSlop.toFloat(), vc.scaledDoubleTapSlop.toFloat())
                 }
+                if (player == null) {
+                    player = OverlayPlayer(ctx.applicationContext ?: ctx)
+                }
+                syncTapMonitorState()
+                receiversRegistered.set(true)
+                logDiag("ScreenOff(sysui): 配置与屏态监听已注册")
+            }.onFailure {
+                logDiag(
+                    "ScreenOff(sysui): 注册监听失败 ${it.javaClass.simpleName}:${it.message} " +
+                        "(cfg=$cfgRxRegistered scr=$screenRxRegistered pwr=$powerKeyRxRegistered)",
+                )
             }
-
-            runCatching {
-                val vc = ViewConfiguration.get(ctx)
-                doubleTapTracker.updateSlops(vc.scaledTouchSlop.toFloat(), vc.scaledDoubleTapSlop.toFloat())
-            }
-            player = OverlayPlayer(ctx.applicationContext ?: ctx)
-            syncTapMonitorState()
-            logDiag("ScreenOff(sysui): 配置与屏态监听已注册")
-        }.onFailure {
-            receiversRegistered.set(false)
-            logDiag("ScreenOff(sysui): 注册监听失败 ${it.javaClass.simpleName}:${it.message}")
         }
     }
 
@@ -1621,9 +1660,13 @@ internal object ScreenOffBridge {
      */
     private fun handlePowerKeySleepHandoff(ctx: Context, reqId: Long, flags: Int) {
         if (reqId <= 0L) return
+        val activePlayer = player
+        if (activePlayer != null && activePlayer.isPowerKeyReqRevoked(reqId)) {
+            logDiag("ScreenOff(sysui): 丢弃已撤销/过期的电源键移交 reqId=$reqId")
+            return
+        }
         val cfg = currentConfig
         val pm = resolvePowerManager()
-        val activePlayer = player
         if (pm == null || activePlayer == null || !pm.isInteractive || !isEffectAllowedNow(cfg, pm)) {
             sendPowerKeyAck(ctx, reqId, accepted = false)
             return
@@ -1632,7 +1675,9 @@ internal object ScreenOffBridge {
         val seed = SystemClock.elapsedRealtimeNanos()
         val compatChain = if (cfg.compatDynamicWallpaper) activeConflictingChain() else null
         val sleepOnce = OnceSleepAction {
-            invokePowerManagerGoToSleepDirect(pm, flags)
+            if (!activePlayer.isPowerKeyReqRevoked(reqId)) {
+                invokePowerManagerGoToSleepDirect(pm, flags)
+            }
         }
         val started = activePlayer.startAsyncCaptureAndPlay(
             cfg = cfg,
@@ -1649,6 +1694,10 @@ internal object ScreenOffBridge {
             compatDynamicChain = compatChain,
             powerKeyReqId = reqId,
         )
+        if (!started && activePlayer.isPowerKeyReqRevoked(reqId)) {
+            logDiag("ScreenOff(sysui): 会话启动复核命中已撤销 reqId=$reqId，静默丢弃")
+            return
+        }
         sendPowerKeyAck(
             ctx = ctx,
             reqId = reqId,
@@ -2085,6 +2134,8 @@ internal object ScreenOffBridge {
         private var dismissedAfterScreenOffRunnable: Runnable? = null
         private var compatFadeDelayRunnable: Runnable? = null
         private var activeCompatChain: String? = null
+        private var activeDismissPolicy: PostSleepDismissPolicy =
+            PostSleepDismissPolicy(PostSleepDismissMode.IMMEDIATE_ON_SCREEN_OFF)
         private var dozeEntered = false
         private var fadeOutStarted = false
         private var waitingForScreenOff = false
@@ -2106,7 +2157,14 @@ internal object ScreenOffBridge {
         ): Boolean {
             val token = sessionGate.tryBegin(powerKeyReqId) ?: return false
             pendingSleepRef.set(sleepOnce)
-            val totalFuseMs = if (compatDynamicChain != null) {
+            val dozeAlwaysOn = readSecureBoolOrNull(ctx, "doze_always_on")
+            val fullScreenAodOn = readSecureBoolOrNull(ctx, "full_screen_aod_on")
+            val dismissPolicy = resolvePostSleepDismissPolicy(
+                dozeAlwaysOn = dozeAlwaysOn,
+                fullScreenAodOn = fullScreenAodOn,
+                activeCompatChain = compatDynamicChain,
+            )
+            val totalFuseMs = if (dismissPolicy.mode == PostSleepDismissMode.WAIT_DOZE_THEN_FADE) {
                 maxOf(MIN_TOTAL_FUSE_MS, cfg.durationMs.toLong() + COMPAT_POST_END_HOLD_MAX_MS + 600L)
             } else {
                 maxOf(MIN_TOTAL_FUSE_MS, cfg.durationMs.toLong() + 700L)
@@ -2117,6 +2175,7 @@ internal object ScreenOffBridge {
                 if (!sessionGate.isValid(token)) return@post
                 waitingForScreenOff = false
                 activeCompatChain = compatDynamicChain
+                activeDismissPolicy = dismissPolicy
                 dozeEntered = false
                 fadeOutStarted = false
 
@@ -2177,9 +2236,10 @@ internal object ScreenOffBridge {
                     val compatTag = compatDynamicChain?.let { " compat=$it" } ?: ""
                     logDiag(
                         "ScreenOff(sysui): 拦截 $methodName via=${capture.via} fx=${fx.key} $originTag$compatTag " +
+                            "aod=$dozeAlwaysOn/$fullScreenAodOn dismiss=${dismissPolicy.mode.name}(${dismissPolicy.coverDelayMs}ms) " +
                             "reason=$sleepReason src=$tapDesktopSrc/$tapLockscreenSrc dur=${cfg.durationMs}ms bmp=${bmp.width}x${bmp.height}",
                     )
-                    runPlaybackOnMain(token, cfg, fx, seed, tapOrigin, bmp, sleepOnce, compatDynamicChain)
+                    runPlaybackOnMain(token, cfg, fx, seed, tapOrigin, bmp, sleepOnce, compatDynamicChain, dismissPolicy)
                 }
             }
             return true
@@ -2194,6 +2254,7 @@ internal object ScreenOffBridge {
             bitmap: Bitmap,
             sleepOnce: OnceSleepAction,
             compatDynamicChain: String?,
+            dismissPolicy: PostSleepDismissPolicy,
         ) {
             if (!sessionGate.isValid(token)) {
                 if (!bitmap.isRecycled) runCatching { bitmap.recycle() }
@@ -2204,6 +2265,7 @@ internal object ScreenOffBridge {
             pendingSleepRef.set(sleepOnce)
             waitingForScreenOff = false
             activeCompatChain = compatDynamicChain
+            activeDismissPolicy = dismissPolicy
             dozeEntered = false
             fadeOutStarted = false
 
@@ -2221,18 +2283,13 @@ internal object ScreenOffBridge {
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
                 WindowManager.LayoutParams.FLAG_SECURE
-            // 兼容动态壁纸模式使用 TRANSLUCENT，支持进入 DOZE 后黑幕 OverlayView 220ms 平滑 Alpha 淡出
-            val pixelFormat = if (compatDynamicChain != null) {
-                PixelFormat.TRANSLUCENT
-            } else {
-                PixelFormat.OPAQUE
-            }
+            // 统一使用 TRANSLUCENT，使普通 AOD / 全屏 AOD / 兼容动态壁纸均可在进入 DOZE 后平滑 220ms Alpha 淡出
             val lp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
                 2026, // TYPE_DISPLAY_OVERLAY
                 secureFlags,
-                pixelFormat,
+                PixelFormat.TRANSLUCENT,
             ).apply {
                 title = "HyperExtremeScreenOffFx"
                 layoutInDisplayCutoutMode =
@@ -2292,24 +2349,37 @@ internal object ScreenOffBridge {
         }
 
         private fun waitDisplayOffOrTimeout(token: Long, holdStartUptime: Long) {
+            val dozeTracker = WaitDozeHoldTracker(
+                holdStartUptimeMs = holdStartUptime,
+                stableOffThresholdMs = WaitDozeHoldTracker.STABLE_STATE_OFF_DISMISS_MS,
+                maxHoldMs = COMPAT_POST_END_HOLD_MAX_MS,
+            )
             val check = object : Runnable {
                 override fun run() {
                     if (!sessionGate.isValid(token)) return
+                    val now = SystemClock.uptimeMillis()
                     val state = runCatching { overlayView?.display?.state }.getOrNull()
-                    val elapsed = SystemClock.uptimeMillis() - holdStartUptime
-                    val compat = activeCompatChain
-                    if (compat != null) {
-                        if (state == Display.STATE_DOZE || state == Display.STATE_DOZE_SUSPEND) {
-                            handleCompatDozeEnteredOnMain(token, "display-poll($state)")
-                            return
-                        }
-                        if (elapsed >= COMPAT_POST_END_HOLD_MAX_MS) {
-                            startCompatFadeOutOnMain(token, "compat-hold-timeout")
-                        } else {
-                            mainHandler.postDelayed(this, 40L)
+                    if (activeDismissPolicy.mode == PostSleepDismissMode.WAIT_DOZE_THEN_FADE) {
+                        when (dozeTracker.evaluate(state, now)) {
+                            WaitDozeHoldAction.ENTER_DOZE_FADE -> {
+                                handleDozeEnteredOnMain(token, "display-poll($state)")
+                            }
+                            WaitDozeHoldAction.SILENT_DISMISS_STABLE_OFF -> {
+                                logDiag(
+                                    "ScreenOff(sysui): WAIT_DOZE 连续 STATE_OFF 稳定 >= ${WaitDozeHoldTracker.STABLE_STATE_OFF_DISMISS_MS}ms（口袋/点按直断屏），提前静默撤层",
+                                )
+                                scheduleCleanDismiss(token, 0L)
+                            }
+                            WaitDozeHoldAction.TIMEOUT_FADE -> {
+                                startFadeOutOnMain(token, "aod-hold-timeout")
+                            }
+                            WaitDozeHoldAction.KEEP_WAITING -> {
+                                mainHandler.postDelayed(this, 40L)
+                            }
                         }
                         return
                     }
+                    val elapsed = now - holdStartUptime
                     val displayDark = state == Display.STATE_OFF ||
                         state == Display.STATE_DOZE ||
                         state == Display.STATE_DOZE_SUSPEND
@@ -2328,20 +2398,20 @@ internal object ScreenOffBridge {
             mainHandler.post {
                 val token = sessionGate.currentToken()
                 if (sessionGate.isValid(token) && waitingForScreenOff && overlayView != null) {
-                    // 兼容动态壁纸模式下必须跨过 STATE_OFF 保持纯黑末帧，等待切入 DOZE 再淡出
-                    if (activeCompatChain != null) return@post
+                    // 原生 AOD（普通/全屏）下必须跨过 ACTION_SCREEN_OFF 与瞬态 STATE_OFF，等待切入 DOZE 再淡出，防止二次亮屏闪屏
+                    if (activeDismissPolicy.mode == PostSleepDismissMode.WAIT_DOZE_THEN_FADE) return@post
                     scheduleCleanDismiss(token, 0L)
                 }
             }
         }
 
-        /** `DreamService#setDozeScreenState(STATE_DOZE / STATE_DOZE_SUSPEND)` 精确触发锚点。 */
+        /** `DreamService#setDozeScreenState(STATE_DOZE / STATE_DOZE_SUSPEND)` 纯只读触发锚点。 */
         fun onDozeScreenStateEntered(state: Int) {
             mainHandler.post {
                 val token = sessionGate.currentToken()
                 if (!sessionGate.isValid(token) || !waitingForScreenOff || overlayView == null) return@post
-                if (activeCompatChain == null) return@post
-                handleCompatDozeEnteredOnMain(token, "setDozeScreenState($state)")
+                if (activeDismissPolicy.mode != PostSleepDismissMode.WAIT_DOZE_THEN_FADE) return@post
+                handleDozeEnteredOnMain(token, "setDozeScreenState($state)")
             }
         }
 
@@ -2350,37 +2420,35 @@ internal object ScreenOffBridge {
             mainHandler.post {
                 val token = sessionGate.currentToken()
                 if (!sessionGate.isValid(token) || !waitingForScreenOff || overlayView == null) return@post
-                if (activeCompatChain != "Alive" || !dozeEntered || fadeOutStarted) return@post
-                compatFadeDelayRunnable?.let { mainHandler.removeCallbacks(it) }
-                compatFadeDelayRunnable = null
-                startCompatFadeOutOnMain(token, "aod-intro-finish-early")
+                if (!activeDismissPolicy.allowEarlyFinishHook || !dozeEntered || fadeOutStarted) return@post
+                // 最短遮盖还没走完时，系统收口回调可能早于原生压暗结束。保留定时，不提前揭幕。
+                if (compatFadeDelayRunnable != null) return@post
+                startFadeOutOnMain(token, "aod-intro-finish-early")
             }
         }
 
-        private fun handleCompatDozeEnteredOnMain(token: Long, trigger: String) {
+        private fun handleDozeEnteredOnMain(token: Long, trigger: String) {
             if (!sessionGate.isValid(token) || fadeOutStarted) return
             if (dozeEntered) return
             dozeEntered = true
             holdCheckRunnable?.let { mainHandler.removeCallbacks(it) }
             holdCheckRunnable = null
 
-            val chain = activeCompatChain ?: return
-            if (chain == "Alive") {
-                // Alive 照片严守零触碰红线：切入 DOZE 后先遮盖约 350ms 盖住残缺入场尾段（或等待早期收敛回调）
+            val coverDelayMs = activeDismissPolicy.coverDelayMs
+            if (coverDelayMs > 0L) {
                 val delayTask = Runnable {
                     if (sessionGate.isValid(token)) {
-                        startCompatFadeOutOnMain(token, "$trigger+350ms")
+                        startFadeOutOnMain(token, "$trigger+${coverDelayMs}ms")
                     }
                 }
                 compatFadeDelayRunnable = delayTask
-                mainHandler.postDelayed(delayTask, ALIVE_PHOTO_AOD_COVER_DELAY_MS)
+                mainHandler.postDelayed(delayTask, coverDelayMs)
             } else {
-                // Infinity / Alive 动态已以 animate=false 直达 AOD 稳态，切入 DOZE 后立即平滑淡出
-                startCompatFadeOutOnMain(token, trigger)
+                startFadeOutOnMain(token, trigger)
             }
         }
 
-        private fun startCompatFadeOutOnMain(token: Long, reason: String) {
+        private fun startFadeOutOnMain(token: Long, reason: String) {
             if (!sessionGate.isValid(token) || fadeOutStarted) return
             val view = overlayView ?: run {
                 sessionGate.finish(token)
@@ -2392,7 +2460,9 @@ internal object ScreenOffBridge {
             compatFadeDelayRunnable = null
             holdCheckRunnable?.let { mainHandler.removeCallbacks(it) }
             holdCheckRunnable = null
-            logDiag("ScreenOff(sysui): 兼容动态壁纸黑幕淡出(${COMPAT_FADEOUT_DURATION_MS}ms, chain=$activeCompatChain, by=$reason)")
+            logDiag(
+                "ScreenOff(sysui): 原生 AOD 黑幕平滑淡出(${COMPAT_FADEOUT_DURATION_MS}ms, chain=${activeCompatChain ?: "static"}, by=$reason)",
+            )
             val fade = ValueAnimator.ofFloat(view.alpha, 0f).apply {
                 duration = COMPAT_FADEOUT_DURATION_MS
                 interpolator = LinearInterpolator()
@@ -2421,6 +2491,8 @@ internal object ScreenOffBridge {
                 cleanupOnMain()
             }
         }
+
+        fun isPowerKeyReqRevoked(reqId: Long): Boolean = sessionGate.isPowerKeyReqRevoked(reqId)
 
         /** 按 `reqId` 精确取消电源键移交会话（忽略过期/不匹配的旧取消）。 */
         fun cancelByPowerKeyReqId(reqId: Long): Boolean {
@@ -2491,6 +2563,7 @@ internal object ScreenOffBridge {
             compatFadeDelayRunnable?.let { mainHandler.removeCallbacks(it) }
             compatFadeDelayRunnable = null
             activeCompatChain = null
+            activeDismissPolicy = PostSleepDismissPolicy(PostSleepDismissMode.IMMEDIATE_ON_SCREEN_OFF)
             dozeEntered = false
             fadeOutStarted = false
             waitingForScreenOff = false

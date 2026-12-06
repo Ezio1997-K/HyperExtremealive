@@ -150,6 +150,10 @@ internal object ForegroundGate {
         listeners.add(listener)
     }
 
+    fun removeListener(listener: (Int) -> Unit) {
+        listeners.remove(listener)
+    }
+
     /** 屏幕是否亮着（灭屏时各链的 resume 必须拒掉，见类注释）。 */
     fun screenOn(): Boolean = runCatching {
         val ctx = HookRuntime.appContext() ?: return@runCatching true

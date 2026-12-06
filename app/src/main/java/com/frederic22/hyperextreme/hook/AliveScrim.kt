@@ -30,6 +30,7 @@ internal object AliveScrim {
     private const val METHOD = "updateScrims"
     private val FIELDS = arrayOf("mState", "mScrimState")
 
+    @Volatile
     private var last = ""
 
     fun install(module: XposedModule, loader: ClassLoader): Boolean {

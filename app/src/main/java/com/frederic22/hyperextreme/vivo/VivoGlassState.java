@@ -224,15 +224,6 @@ final class VivoGlassState {
                         localMaskOffX = snap.maskOffX;
                         localMaskOffY = snap.maskOffY;
                         consumedGen = snap.generation;
-                    } else if (preArmed) {
-                        dissolveStart = 1f;
-                        if (snap.generation > 0L && snap.texStyle == texStyle) {
-                            localMaskOffX = snap.maskOffX;
-                            localMaskOffY = snap.maskOffY;
-                            consumedGen = snap.generation;
-                        } else if (preArmedGen > 0L) {
-                            consumedGen = preArmedGen;
-                        }
                     }
                 }
             }
@@ -258,20 +249,26 @@ final class VivoGlassState {
         preArmedGen = -1L;
     }
 
-    /** 供纯桌面 Engine 在隐藏态锁屏亮起时预置 `prog = 1.0`，返回 true 表示本次需重绘并提交缓冲。 */
+    /**
+     * 供纯桌面 Engine 在隐藏态确认锁屏已真实展示纹理后预置缓冲，返回 true 表示本次需重绘并提交缓冲。
+     * 若锁屏尚未发布有效纹理快照（例如 AOD 指纹直解进桌面），直接返回 false，绝不盲刷 1.0 满纹理。
+     */
     boolean preArmForUnlock() {
         if (!isUnlockDissolveEnabled()) return false;
         SharedSnapshot snap = sharedSnapshot;
-        if (snap.generation > 0L && snap.texStyle == texStyle) {
-            localMaskOffX = snap.maskOffX;
-            localMaskOffY = snap.maskOffY;
-            preArmedGen = snap.generation;
-        } else {
-            preArmedGen = 0L;
+        if (snap.generation <= 0L
+            || snap.generation == consumedGen
+            || snap.texStyle != texStyle
+            || snap.lockTexProg <= 0.02f) {
+            return false;
         }
-        prog = 1f;
-        startProg = 1f;
-        targetProg = 1f;
+        float armed = Math.min(1f, snap.lockTexProg);
+        localMaskOffX = snap.maskOffX;
+        localMaskOffY = snap.maskOffY;
+        preArmedGen = snap.generation;
+        prog = armed;
+        startProg = armed;
+        targetProg = armed;
         animating = false;
         preArmed = true;
         return true;
@@ -301,25 +298,20 @@ final class VivoGlassState {
             && snap.generation != consumedGen
             && snap.texStyle == texStyle
             && snap.lockTexProg > 0.02f;
-        if (!preArmed && !hasUnconsumedShared) {
+        if (!hasUnconsumedShared) {
+            // 锁屏从未展示有效纹理（如息屏指纹直达桌面）：清理残留 preArm，保持桌面干净 prog=0
+            preArmed = false;
+            preArmedGen = -1L;
+            prog = 0f;
+            startProg = 0f;
+            targetProg = 0f;
+            animating = false;
             return false;
         }
-        float start;
-        if (hasUnconsumedShared) {
-            start = Math.min(1f, snap.lockTexProg);
-            localMaskOffX = snap.maskOffX;
-            localMaskOffY = snap.maskOffY;
-            consumedGen = snap.generation;
-        } else {
-            start = 1f;
-            if (snap.generation > 0L && snap.texStyle == texStyle) {
-                localMaskOffX = snap.maskOffX;
-                localMaskOffY = snap.maskOffY;
-                consumedGen = snap.generation;
-            } else if (preArmedGen > 0L) {
-                consumedGen = preArmedGen;
-            }
-        }
+        float start = Math.min(1f, snap.lockTexProg);
+        localMaskOffX = snap.maskOffX;
+        localMaskOffY = snap.maskOffY;
+        consumedGen = snap.generation;
         preArmed = false;
         preArmedGen = -1L;
         prog = start;
@@ -330,6 +322,10 @@ final class VivoGlassState {
         useCurve = (texStyle != VivoFlashSpec.TEX_STYLE_FROSTED);
         animating = true;
         return true;
+    }
+
+    float currentProg() {
+        return prog;
     }
 
     float sample(long now, int currentMode, boolean isLockEngine) {

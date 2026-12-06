@@ -33,6 +33,11 @@ public final class VivoGlassDesktopScene implements VivoScene {
     private int mode = 2;
     private volatile boolean visible;
     private volatile boolean closed;
+    private boolean systemFullAodScaling;
+
+    private boolean effectiveWallpaperZoom() {
+        return target.getWallpaperZoom() && !systemFullAodScaling;
+    }
 
     public VivoGlassDesktopScene(
         VivoEngineRuntime runtime,
@@ -130,6 +135,14 @@ public final class VivoGlassDesktopScene implements VivoScene {
     }
 
     @Override
+    public void setSystemFullAodScaling(boolean active) {
+        if (closed || systemFullAodScaling == active) return;
+        systemFullAodScaling = active;
+        zoom.enabled(effectiveWallpaperZoom(), mode, System.nanoTime());
+        if (visible) invalidate.run();
+    }
+
+    @Override
     public void updateTuning(VivoServiceTarget next) {
         if (closed) return;
         long now = System.nanoTime();
@@ -141,7 +154,7 @@ public final class VivoGlassDesktopScene implements VivoScene {
             crop.restore(next.getCropX(), next.getCropY(), next.getCropZoom());
         }
         if (zoomChanged) {
-            zoom.enabled(next.getWallpaperZoom(), mode, now);
+            zoom.enabled(effectiveWallpaperZoom(), mode, now);
         }
         if (aodBrightChanged) {
             dim.target(next.getAodBrightness(), mode, true, now);
@@ -154,7 +167,7 @@ public final class VivoGlassDesktopScene implements VivoScene {
     public boolean preArmUnlockDissolve(long now) {
         if (closed) return false;
         if (!glassState.preArmForUnlock()) return false;
-        drawAtInternal(now, 1f);
+        drawAtInternal(now, glassState.currentProg());
         return true;
     }
 

@@ -160,6 +160,50 @@ internal class EarlyAodExitCoordinator(
 }
 
 /**
+ * 全屏 AOD 压暗渐变曲线（对齐 HyperOS 原生 `WallpaperParam` 缓启节拍，消除 `black=0.5 -> 0.3` 二次回调引起的 V 型回弹）。
+ */
+internal enum class AodDimCurve {
+    /** 首次进全屏 AOD（~750ms）：三次缓启缓停，T+176~200ms 仅走 ~5~8%，绝不跌穿后续 0.70 目标。 */
+    ENTER_SMOOTH,
+
+    /** AOD 期间收到 `onBrightnessChanged` 改目标（~550ms）：三次缓出无缝续接，保持单调无停顿。 */
+    RETARGET_SMOOTH,
+
+    /** 退出 AOD 或自定义全黑 AOD（300ms）：线性快切。 */
+    LINEAR,
+}
+
+internal object AodDimTiming {
+    const val FULL_AOD_ENTER_MS = 750L
+    const val FULL_AOD_RETARGET_MS = 550L
+    const val FAST_DIM_MS = 300L
+
+    fun evalCurve(rawT: Float, curve: AodDimCurve): Float {
+        val t = rawT.coerceIn(0f, 1f)
+        return when (curve) {
+            AodDimCurve.ENTER_SMOOTH -> {
+                if (t < 0.5f) {
+                    4f * t * t * t
+                } else {
+                    val f = -2f * t + 2f
+                    1f - (f * f * f) * 0.5f
+                }
+            }
+            AodDimCurve.RETARGET_SMOOTH -> {
+                val u = 1f - t
+                1f - u * u * u
+            }
+            AodDimCurve.LINEAR -> t
+        }
+    }
+
+    fun stepValue(from: Float, target: Float, rawT: Float, curve: AodDimCurve): Float {
+        val eased = evalCurve(rawT, curve)
+        return (from + (target - from) * eased).coerceIn(0f, 1f)
+    }
+}
+
+/**
  * 空间壁纸的 **AOD（息屏显示）适配**（2026-10-30，v1.5.76）。
  *
  * ## 系统在 AOD 上做了什么（反编译实证）
@@ -214,10 +258,8 @@ internal object SpatialAod {
     internal fun isNonFullAodWake(
         lastNonOnDisplayState: Int,
         fullAodSettingOn: Boolean?,
-        suppressFullAod: Boolean,
     ): Boolean = when {
         lastNonOnDisplayState == Display.STATE_OFF -> true
-        suppressFullAod -> true
         fullAodSettingOn == null -> false // 读取 full_screen_aod_on 异常时保守沿用原生退场
         else -> !fullAodSettingOn
     }
@@ -249,7 +291,6 @@ internal object SpatialAod {
     fun onScreenOnObserved(
         ctx: Context?,
         lastNonOnDisplayState: Int,
-        suppressFullAod: Boolean,
     ) {
         if (!hasRunningDynamicChain()) return
         val fullAodSettingOn: Boolean? = if (ctx == null) {
@@ -259,13 +300,13 @@ internal object SpatialAod {
                 Settings.Secure.getInt(ctx.contentResolver, "full_screen_aod_on", 0) == 1
             }.getOrNull()
         }
-        val nonFullOrOff = isNonFullAodWake(lastNonOnDisplayState, fullAodSettingOn, suppressFullAod)
+        val nonFullOrOff = isNonFullAodWake(lastNonOnDisplayState, fullAodSettingOn)
         val scheduled = earlyExitCoordinator.onScreenOn(
             isNonFullAodOrDisplayOff = nonFullOrOff,
             musicYielding = isAnyDynamicMusicYielding(),
         )
         if (scheduled) {
-            val msg = "SpatialAod: 调度非全屏AOD/黑屏提前退场(session=${earlyExitCoordinator.currentSessionId()}, delay=${EarlyAodExitCoordinator.EARLY_EXIT_DELAY_MS}ms, lastDisp=$lastNonOnDisplayState, fullAod=$fullAodSettingOn, supFull=$suppressFullAod)"
+            val msg = "SpatialAod: 调度非全屏AOD/黑屏提前退场(session=${earlyExitCoordinator.currentSessionId()}, delay=${EarlyAodExitCoordinator.EARLY_EXIT_DELAY_MS}ms, lastDisp=$lastNonOnDisplayState, fullAod=$fullAodSettingOn)"
             Log.w(LOG_TAG, msg)
             HookRuntime.log(msg)
         }

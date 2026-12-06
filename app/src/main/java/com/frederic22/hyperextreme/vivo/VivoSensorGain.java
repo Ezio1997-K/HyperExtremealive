@@ -29,6 +29,17 @@ final class VivoSensorGain implements SensorEventListener, AutoCloseable {
         return (float) Math.pow(value < 0 ? 10 : 2, value / 50.0);
     }
 
+    /** 灭屏瞬间摘掉陀螺监听，不等 Engine 可见性回调。之后可由 {@link #start()} 重新注册。 */
+    void stop() {
+        active = false;
+        if (manager == null) return;
+        if (registered) {
+            manager.unregisterListener(this);
+            registered = false;
+        }
+        if (gyro != null) manager.unregisterListener(original, gyro);
+    }
+
     void start() {
         active = true;
         if (gyro == null || manager == null) return;

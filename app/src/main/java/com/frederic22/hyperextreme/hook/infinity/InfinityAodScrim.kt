@@ -51,6 +51,7 @@ internal object InfinityAodScrim {
                             !musicCoverRaw &&
                             !InfinityRenderer.isMusicYielded()) ||
                             (com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.isRunning() &&
+                                com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.isMountAttached() &&
                                 com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.hasCustomAodBrightness() &&
                                 !musicCoverRaw &&
                                 !com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.isMusicYielded())

@@ -137,6 +137,10 @@ data class ScreenOffConfig(
     val haptic: Boolean = false,
     val respectLpm: Boolean = true,
     val skipWhenAliveActive: Boolean = true,
+    /**
+     * 历史兼容字段（旧配置 `;aodclk=` 反序列化保留，默认 `true`，不再参与运行时 AOD 屏蔽分支；
+     * 熄屏特效全面兼容系统原生 AOD 状态机）。
+     */
     val showAodClock: Boolean = true,
 ) {
     /** 兼容动态壁纸模式（与 [skipWhenAliveActive] 严格互反，默认关闭）。 */
