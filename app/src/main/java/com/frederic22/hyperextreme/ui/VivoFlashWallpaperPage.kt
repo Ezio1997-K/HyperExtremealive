@@ -101,8 +101,6 @@ internal fun VivoFlashWallpaperDetail(state: MaskUiState) {
     var clearSeq by remember { mutableIntStateOf(0) }
     var showClearAll by remember { mutableStateOf(false) }
 
-    var showConflict by remember { mutableStateOf(false) }
-    var conflictOther by remember { mutableStateOf<RunningWallpaper?>(null) }
     var busy by remember { mutableStateOf(false) }
 
     var sheetOpen by remember { mutableStateOf(false) }
@@ -205,12 +203,6 @@ internal fun VivoFlashWallpaperDetail(state: MaskUiState) {
     }
 
     fun applyPreset(preset: VivoFlashPreset) {
-        val other = WallpaperConflict.running(ctx, state, WallpaperChain.VIVO_FLASH)
-        if (other != null) {
-            conflictOther = other
-            showConflict = true
-            return
-        }
         haptic()
         busy = true
         val appCtx = ctx.applicationContext
@@ -218,10 +210,14 @@ internal fun VivoFlashWallpaperDetail(state: MaskUiState) {
         val aodBright = effectiveAodBrightness()
         vivoFlashApplyScope.launch {
             try {
+                if (!WallpaperConflict.disableAllOthers(ctx, state, WallpaperChain.VIVO_FLASH)) {
+                    return@launch
+                }
                 Log.i("VivoFlashPage", "applyPreset: id=${preset.id}, style=${preset.style}")
                 val outcome = withContext(Dispatchers.IO) {
                     VivoWallpaperApply.apply(appCtx, preset, aodBright)
                 }
+                WallpaperConflict.invalidateCache()
                 when (outcome) {
                     VivoWallpaperApply.Outcome.HotReloaded -> {
                         appPrefs.setVivoFlashPresetOrder(
@@ -656,21 +652,6 @@ internal fun VivoFlashWallpaperDetail(state: MaskUiState) {
                     }
                 }
             }
-        },
-    )
-
-    FeatureConflictDialog(
-        show = showConflict,
-        summary = conflictOther?.let { WallpaperConflict.summary(it, WallpaperChain.VIVO_FLASH) } ?: "",
-        onDismissRequest = {
-            showConflict = false
-            conflictOther = null
-        },
-        onConfirmClose = {
-            val other = conflictOther
-            showConflict = false
-            conflictOther = null
-            if (other != null) scope.launch { WallpaperConflict.disable(ctx, state, other) }
         },
     )
 }

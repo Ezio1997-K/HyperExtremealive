@@ -10,21 +10,29 @@ import java.util.regex.Pattern
 /**
  * Infinity 专用 GLES30 着色器编译与资产读取器（直接读模块 APK assets，零外部依赖）。
  */
-internal class InfinityAssetGl(
-    assets: AssetManager,
-    vertexPath: String,
-    fragmentPath: String,
+internal class InfinityAssetGl private constructor(
+    vertexSrc: String,
+    fragmentSrc: String,
 ) : AutoCloseable {
+
+    constructor(
+        assets: AssetManager,
+        vertexPath: String,
+        fragmentPath: String,
+    ) : this(
+        source(assets, vertexPath, HashSet()),
+        source(assets, fragmentPath, HashSet()),
+    )
 
     val id: Int
     private val uniforms = HashMap<String, Int>()
 
     init {
-        val v = compile(GLES30.GL_VERTEX_SHADER, source(assets, vertexPath, HashSet()))
+        val v = compile(GLES30.GL_VERTEX_SHADER, vertexSrc)
         var f = 0
         var p = 0
         try {
-            f = compile(GLES30.GL_FRAGMENT_SHADER, source(assets, fragmentPath, HashSet()))
+            f = compile(GLES30.GL_FRAGMENT_SHADER, fragmentSrc)
             p = GLES30.glCreateProgram()
             GLES30.glAttachShader(p, v)
             GLES30.glAttachShader(p, f)
@@ -65,6 +73,9 @@ internal class InfinityAssetGl(
 
     companion object {
         private val INCLUDE_PATTERN = Pattern.compile("#include\\s+<([^>]+)>")
+
+        fun fromSource(vertexSrc: String, fragmentSrc: String): InfinityAssetGl =
+            InfinityAssetGl(vertexSrc, fragmentSrc)
 
         fun bytes(assets: AssetManager, path: String): ByteArray {
             assets.open(path).use { input ->

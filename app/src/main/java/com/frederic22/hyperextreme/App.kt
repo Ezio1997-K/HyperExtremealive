@@ -121,6 +121,7 @@ class App : Application() {
             // settings / updater 进程里的 hook 只认属性（读不到模块私有 prefs），
             // `debug.*` 不持久化 ⇒ 每次启动都要补回，否则重开机后换过的 logo 会打回原版。
             LogoFlag.push(prefs.logoSettingsOn, prefs.logoUpdaterOn, prefs.logoDimen)
+            com.frederic22.hyperextreme.screenoff.ScreenOffPrefs.pushToSystemUi(this)
             // 开关开着但图可能失效（重装/换图）——启动时再推一次给 miwallpaper。
             if (prefs.parallaxCoverDesktop) {
                 Thread { runCatching { ParallaxFeed.push(this) } }.apply { isDaemon = true }.start()
@@ -166,6 +167,8 @@ class App : Application() {
                 gesture = prefs.infinityGesture,
                 gyro = prefs.infinityGyro,
                 aodBrightness = prefs.effectiveInfinityAodBrightness,
+                starCount = prefs.infinityStarCount,
+                s8Enhanced = prefs.infinityS8Enhanced,
             )
             val adynVariant = prefs.adynActiveVariant
             AliveDynamicFlag.push(

@@ -29,6 +29,64 @@ object SpatialServiceMode {
     private const val TAG = "SPATIAL_WP"
 
     /**
+     * 壁纸服务运行态三态查询结果：
+     * - [RUNNING]：确认桌面或锁屏至少一侧归属目标服务；
+     * - [STOPPED]：明确确认目标服务在全部可校验侧均已停止；
+     * - [UNKNOWN]：查询异常，或 API 33 无法独立校验锁屏归属（绝不折算为 STOPPED）。
+     */
+    internal enum class RunningState {
+        RUNNING,
+        STOPPED,
+        UNKNOWN,
+    }
+
+    internal fun queryRunningState(
+        sdkInt: Int,
+        querySystem: () -> Boolean,
+        queryLock: () -> Boolean,
+    ): RunningState = runCatching {
+        if (sdkInt >= 34) {
+            if (querySystem() || queryLock()) RunningState.RUNNING else RunningState.STOPPED
+        } else {
+            // API 33 只能查桌面侧，无法独立确认锁屏侧是否已停止
+            if (querySystem()) RunningState.RUNNING else RunningState.UNKNOWN
+        }
+    }.onFailure {
+        runCatching { Log.w(TAG, "查询壁纸运行态失败：${it.javaClass.simpleName}: ${it.message}") }
+    }.getOrDefault(RunningState.UNKNOWN)
+
+    internal fun queryRunningState(
+        ctx: Context,
+        service: Class<out WallpaperService> = SpatialWallpaperService::class.java,
+    ): RunningState {
+        val app = ctx.applicationContext ?: ctx
+        val wm = WallpaperManager.getInstance(app)
+        val pkg = app.packageName
+        val cls = service.name
+        fun ours(info: WallpaperInfo?): Boolean {
+            val c = info?.component ?: return false
+            return c.packageName == pkg && c.className == cls
+        }
+        return queryRunningState(
+            sdkInt = Build.VERSION.SDK_INT,
+            querySystem = {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    ours(wm.getWallpaperInfo(WallpaperManager.FLAG_SYSTEM))
+                } else {
+                    ours(wm.getWallpaperInfo())
+                }
+            },
+            queryLock = {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    ours(wm.getWallpaperInfo(WallpaperManager.FLAG_LOCK))
+                } else {
+                    false
+                }
+            },
+        )
+    }
+
+    /**
      * 当前系统壁纸是不是我们的 service。
      *
      * **桌面和锁屏任一命中就算"运行中"**：用户在系统页可以选"仅桌面 / 仅锁屏 / 同时"，
@@ -44,20 +102,7 @@ object SpatialServiceMode {
     fun isRunning(
         ctx: Context,
         service: Class<out WallpaperService> = SpatialWallpaperService::class.java,
-    ): Boolean = runCatching {
-        val wm = WallpaperManager.getInstance(ctx)
-        val pkg = ctx.packageName
-        fun ours(info: android.app.WallpaperInfo?): Boolean {
-            val c = info?.component ?: return false
-            return c.packageName == pkg && c.className == service.name
-        }
-        if (Build.VERSION.SDK_INT >= 34) {
-            ours(wm.getWallpaperInfo(WallpaperManager.FLAG_SYSTEM)) ||
-                ours(wm.getWallpaperInfo(WallpaperManager.FLAG_LOCK))
-        } else {
-            ours(wm.getWallpaperInfo())
-        }
-    }.getOrDefault(false)
+    ): Boolean = queryRunningState(ctx, service) == RunningState.RUNNING
 
     /**
      * 打开系统动态壁纸页 —— 目标**直达预览页**。
@@ -160,47 +205,115 @@ object SpatialServiceMode {
         Log.i(TAG, "openPicker: A=$a B=$b C=$c")
     }
 
+    internal fun computeClearFlagsForComponent(
+        sysMatches: Boolean,
+        lockMatches: Boolean,
+    ): Int {
+        var flags = 0
+        if (sysMatches) flags = flags or WallpaperManager.FLAG_SYSTEM
+        if (lockMatches) flags = flags or WallpaperManager.FLAG_LOCK
+        return flags
+    }
+
     /**
-     * 准备并跳转：先把「要渲染哪张图」落盘，再拉起系统页。
-     *
-     * 壁纸进程是独立进程，读不到 UI 侧的内存状态，只能靠 [SpatialServiceTarget] 这个文件。
-     * **先写文件再跳转** —— 用户从系统页返回时壁纸进程可能已经开始渲染了。
-     */
-    /**
-     * 准备并跳转：先把「要渲染哪张图」落盘，再拉起系统页。
+     * 准备并跳转：先把「要渲染哪张图」原子落盘，成功后才拉起系统页。
      *
      * 壁纸进程是独立进程，读不到 UI 侧的内存状态，只能靠 target 文件。
      * **先写文件再跳转** —— 用户从系统页返回时壁纸进程可能已经开始渲染了。
      *
      * @param service 目标壁纸服务（空间 / 光栅）
-     * @param writeTarget 目标文件的写入方式（两套壁纸**各一份**，互不覆盖）
+     * @param writeTarget 目标文件的原子写入方式（返回 `true` 才跳转）
      */
     fun enable(
         ctx: Context,
         key: String,
         service: Class<out WallpaperService> = SpatialWallpaperService::class.java,
-        writeTarget: (Context, String) -> Unit = { c, k -> SpatialServiceTarget.write(c, k) },
-    ) {
-        writeTarget(ctx, key)
+        writeTarget: (Context, String) -> Boolean = { c, k -> SpatialServiceTarget.write(c, k) },
+    ): Boolean {
+        if (!writeTarget(ctx, key)) return false
         openPicker(ctx, service)
+        return true
+    }
+
+    internal fun executeDisable(
+        sdkInt: Int,
+        querySystem: () -> Boolean,
+        queryLock: () -> Boolean,
+        clearFlags: (Int) -> Unit,
+        clearTarget: () -> Unit,
+    ): Boolean {
+        val clearOk = runCatching {
+            if (sdkInt >= 34) {
+                val sysOurs = querySystem()
+                val lockOurs = queryLock()
+                val flags = computeClearFlagsForComponent(sysOurs, lockOurs)
+                if (flags != 0) {
+                    clearFlags(flags)
+                }
+            } else {
+                // API 33 无法独立校验锁屏归属：只清除已确认归属的桌面侧（FLAG_SYSTEM），
+                // 绝不盲目执行 clear(FLAG_SYSTEM or FLAG_LOCK) 误清锁屏壁纸。
+                if (querySystem()) {
+                    clearFlags(WallpaperManager.FLAG_SYSTEM)
+                }
+            }
+            true
+        }.onFailure {
+            runCatching { Log.w(TAG, "clear 壁纸失败：${it.javaClass.simpleName}: ${it.message}") }
+        }.getOrDefault(false)
+
+        if (!clearOk) {
+            return false
+        }
+
+        // 停用复查严格区分 STOPPED / RUNNING / UNKNOWN：
+        // 仅在明确确认 STOPPED（API 34+ 双侧均非本服务且查询无异常）时才删 target 并返回成功；
+        // API 33 因无法确认锁屏侧归属恒返回 UNKNOWN，保留 target 并中止需双侧确认的自动切换。
+        val afterState = queryRunningState(sdkInt, querySystem, queryLock)
+        if (afterState != RunningState.STOPPED) {
+            return false
+        }
+        clearTarget()
+        return true
     }
 
     /**
-     * 恢复到系统默认壁纸（桌面 + 锁屏一起清）。
+     * 按组件归属精准清除旧壁纸服务（仅清除该 [service] 实际占用的桌面/锁屏 flag，绝不误清另一侧）。
      *
-     * ⚠️ 必须清 **both**：只清 `FLAG_SYSTEM` 的话，之前设成 both 的壁纸会"退化成只剩锁屏"，
-     * 我们的 service 还赖在锁屏上（官方文档原话："it will become lock screen only"）。
-     *
-     * @param clearTarget 目标文件的清理方式（与 [enable] 的写入方成对）
+     * 仅当清除成功且停用复查明确确认 [RunningState.STOPPED] 时，才清理对应的 target 文件并返回 `true`；
+     * 若清除失败、服务仍在运行、查询异常或 API 33 无法确认锁屏侧归属，均保留原 target 并返回 `false`。
      */
     fun disable(
         ctx: Context,
+        service: Class<out WallpaperService> = SpatialWallpaperService::class.java,
         clearTarget: (Context) -> Unit = { SpatialServiceTarget.clear(it) },
-    ) {
-        runCatching {
-            WallpaperManager.getInstance(ctx)
-                .clear(WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK)
-        }.onFailure { Log.w(TAG, "clear 壁纸失败：${it.javaClass.simpleName}: ${it.message}") }
-        clearTarget(ctx)
+    ): Boolean {
+        val app = ctx.applicationContext ?: ctx
+        val wm = WallpaperManager.getInstance(app)
+        val pkg = app.packageName
+        val cls = service.name
+        fun isOurs(info: WallpaperInfo?): Boolean {
+            val c = info?.component ?: return false
+            return c.packageName == pkg && c.className == cls
+        }
+        return executeDisable(
+            sdkInt = Build.VERSION.SDK_INT,
+            querySystem = {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    isOurs(wm.getWallpaperInfo(WallpaperManager.FLAG_SYSTEM))
+                } else {
+                    isOurs(wm.getWallpaperInfo())
+                }
+            },
+            queryLock = {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    isOurs(wm.getWallpaperInfo(WallpaperManager.FLAG_LOCK))
+                } else {
+                    false
+                }
+            },
+            clearFlags = { flags -> wm.clear(flags) },
+            clearTarget = { clearTarget(app) },
+        )
     }
 }

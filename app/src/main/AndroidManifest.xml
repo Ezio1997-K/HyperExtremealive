@@ -169,6 +169,11 @@
             android:exported="false"
             android:theme="@style/Theme.MaskSwap" />
 
+        <activity
+            android:name=".ui.ScreenOffPreviewActivity"
+            android:exported="false"
+            android:theme="@style/Theme.MaskSwap" />
+
         <!--
           Serves the replacement images to the hooked process (com.miui.aod runs under a
           different uid, so a plain file path would not be readable there).

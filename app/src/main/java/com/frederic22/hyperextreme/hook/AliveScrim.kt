@@ -56,6 +56,11 @@ internal object AliveScrim {
                             // MC 共存要用它判「现在是不是桌面态」（v1.22.104）：
                             // `sCoverMode` 在解锁后仍是 true，桌面态必须**不让路**。
                             runCatching { Coexist.noteScrim(st) }
+                            if (st.contains("AOD") || st.contains("PULSING")) {
+                                runCatching { SpatialAod.onEnterAodObserved() }
+                            } else if (st.contains("UNLOCKED")) {
+                                runCatching { SpatialAod.onUnlockObserved() }
+                            }
                             runCatching { AliveRenderer.onScrimState(st) }
                             runCatching { com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.onScrimState(st) }
                             runCatching { com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicRenderer.onScrimState(st) }

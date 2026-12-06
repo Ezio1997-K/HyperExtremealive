@@ -26,6 +26,7 @@ import android.view.Display
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.ViewConfiguration
+import com.frederic22.hyperextreme.hook.screenoff.PowerKeyBridgeProtocol
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -57,6 +58,32 @@ class VivoWallpaperService : WallpaperService() {
             if (hint <= 0L) return sharedGeneration.get()
             return sharedGeneration.updateAndGet { prev -> maxOf(prev, hint) }
         }
+
+        /** 模块内部（App → `:vivo_wallpaper`）控制广播的发送方权限。 */
+        internal fun resolveModuleSenderPermission(): String = VivoPresetStore.PERM_VIVO_BRIDGE
+
+        /**
+         * `com.android.systemui` → `:vivo_wallpaper` 反向回执/同步广播的发送方权限：
+         * 绝不使用 `PERM_VIVO_BRIDGE`（非 `UID 1000` 机型上 SystemUI 不持有该权限），
+         * 改用 SystemUI 必定持有的系统权限 `android.permission.STATUS_BAR_SERVICE`。
+         */
+        internal fun resolveSystemUiSenderPermission(): String = PowerKeyBridgeProtocol.PERM_SYSTEM_UI_BRIDGE
+
+        internal fun isTrustedModuleBridgeSender(
+            sentFromUid: Int,
+            myUid: Int,
+            sentFromPackage: String?,
+            modulePackage: String,
+        ): Boolean = sentFromUid == myUid || sentFromPackage == modulePackage
+
+        internal fun isTrustedSystemUiBridgeSender(
+            sentFromUid: Int,
+            sentFromPackage: String?,
+            intentSender: String?,
+        ): Boolean = sentFromUid == PowerKeyBridgeProtocol.SYSTEM_UID ||
+            sentFromUid == 0 ||
+            sentFromPackage == PowerKeyBridgeProtocol.SYSTEM_UI_PACKAGE ||
+            intentSender == PowerKeyBridgeProtocol.SYSTEM_UI_PACKAGE
 
         private fun advanceGeneration(hint: Long = 0L): Long {
             val floor = maxOf(hint, System.currentTimeMillis())
@@ -118,17 +145,32 @@ class VivoWallpaperService : WallpaperService() {
         private val keyguardManager by lazy { getSystemService(KeyguardManager::class.java) }
         private val displayManager by lazy { getSystemService(DisplayManager::class.java) }
 
-        /** 受签名权限保护的模块/SystemUI 控制广播接收器（与系统生命周期广播严格分离）。 */
-        private val controlReceiver = object : BroadcastReceiver() {
+        /** 模块内部控制广播接收器（`ACTION_VIVO_RELOAD`，发送方持有 `PERM_VIVO_BRIDGE`）。 */
+        private val moduleControlReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 val action = intent?.action ?: return
-                if (!isTrustedBridgeSender(this)) return
+                if (!isTrustedModuleSender(this)) return
+                gl?.post {
+                    if (destroyed) return@post
+                    if (action == VivoPresetStore.ACTION_VIVO_RELOAD) {
+                        reloadConfigIfNeeded(force = true)
+                    }
+                }
+            }
+        }
+
+        /**
+         * SystemUI → `:vivo_wallpaper` 反向回执/同步广播接收器：
+         * 独立以 `STATUS_BAR_SERVICE` 注册（不要求 SystemUI 持有模块自定义 `PERM_VIVO_BRIDGE`），
+         * 确保 SystemUI 跑在非 `UID 1000`（如 `UID 10231`）时回执不被 AMS 拦截。
+         */
+        private val systemUiBridgeReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                if (!isTrustedSystemUiSender(this, intent)) return
                 gl?.post {
                     if (destroyed) return@post
                     when (action) {
-                        VivoPresetStore.ACTION_VIVO_RELOAD -> {
-                            reloadConfigIfNeeded(force = true)
-                        }
                         VivoPresetStore.ACTION_VIVO_COEXIST -> {
                             val on = intent.getBooleanExtra(VivoPresetStore.EXTRA_MUSIC_COVER, false)
                             if (musicCoverActive != on) {
@@ -186,11 +228,19 @@ class VivoWallpaperService : WallpaperService() {
                 gl?.post {
                     if (destroyed) return@post
                     when (action) {
-                        Intent.ACTION_SCREEN_OFF -> updateMode(0, animate = true)
+                        Intent.ACTION_SCREEN_OFF -> {
+                            updateMode(0, animate = true)
+                            if (!isLockscreenEngine() && isDesktopEngine() && !visible) {
+                                renderHiddenUnlockPreArm(arm = false)
+                            }
+                        }
                         Intent.ACTION_USER_PRESENT -> updateMode(2, animate = true)
                         Intent.ACTION_SCREEN_ON -> {
                             val next = if (keyguardManager?.isKeyguardLocked == true) 1 else 2
                             updateMode(next, animate = true)
+                            if (next == 1 && !isLockscreenEngine() && isDesktopEngine() && !visible) {
+                                renderHiddenUnlockPreArm(arm = true)
+                            }
                         }
                     }
                 }
@@ -218,14 +268,21 @@ class VivoWallpaperService : WallpaperService() {
             }
         }
 
-        private fun isTrustedBridgeSender(receiver: BroadcastReceiver): Boolean {
+        private fun isTrustedModuleSender(receiver: BroadcastReceiver): Boolean {
             if (Build.VERSION.SDK_INT < 34) return true
             val uid = runCatching { receiver.sentFromUid }.getOrDefault(-1)
-            if (uid == Process.myUid() || uid == Process.SYSTEM_UID || uid == Process.ROOT_UID) {
-                return true
-            }
             val pkg = runCatching { receiver.sentFromPackage }.getOrNull()
-            return pkg == packageName || pkg == "com.android.systemui"
+            return isTrustedModuleBridgeSender(uid, Process.myUid(), pkg, packageName)
+        }
+
+        private fun isTrustedSystemUiSender(receiver: BroadcastReceiver, intent: Intent?): Boolean {
+            if (Build.VERSION.SDK_INT < 34) return true
+            val uid = runCatching { receiver.sentFromUid }.getOrDefault(-1)
+            val pkg = runCatching { receiver.sentFromPackage }.getOrNull()
+            val intentSender = intent?.let {
+                runCatching { Intent::class.java.getMethod("getSender").invoke(it) as? String }.getOrNull()
+            }
+            return isTrustedSystemUiBridgeSender(uid, pkg, intentSender)
         }
 
         private fun isLockscreenEngine(): Boolean {
@@ -258,8 +315,8 @@ class VivoWallpaperService : WallpaperService() {
             }
             setTouchEventsEnabled(true)
             currentMode = inferMode()
-            val controlFilter = IntentFilter().apply {
-                addAction(VivoPresetStore.ACTION_VIVO_RELOAD)
+            val moduleControlFilter = IntentFilter(VivoPresetStore.ACTION_VIVO_RELOAD)
+            val systemUiFilter = IntentFilter().apply {
                 addAction(VivoPresetStore.ACTION_VIVO_COEXIST)
                 addAction(VivoPresetStore.ACTION_VIVO_LIQUID_TAP)
                 addAction(VivoPresetStore.ACTION_VIVO_SYNC_REQUEST)
@@ -271,13 +328,22 @@ class VivoWallpaperService : WallpaperService() {
             }
             runCatching {
                 registerReceiver(
-                    controlReceiver,
-                    controlFilter,
-                    VivoPresetStore.PERM_VIVO_BRIDGE,
+                    moduleControlReceiver,
+                    moduleControlFilter,
+                    resolveModuleSenderPermission(),
                     null,
                     Context.RECEIVER_EXPORTED,
                 )
-            }.onFailure { Log.e(tag, "Failed to register controlReceiver", it) }
+            }.onFailure { Log.e(tag, "Failed to register moduleControlReceiver", it) }
+            runCatching {
+                registerReceiver(
+                    systemUiBridgeReceiver,
+                    systemUiFilter,
+                    resolveSystemUiSenderPermission(),
+                    null,
+                    Context.RECEIVER_EXPORTED,
+                )
+            }.onFailure { Log.e(tag, "Failed to register systemUiBridgeReceiver", it) }
             runCatching {
                 registerReceiver(systemReceiver, sysFilter, Context.RECEIVER_EXPORTED)
             }.onFailure { Log.e(tag, "Failed to register systemReceiver", it) }
@@ -312,9 +378,17 @@ class VivoWallpaperService : WallpaperService() {
                 if (w <= 0 || h <= 0) return@post
                 val sc = scene ?: return@post
                 val tgt = activeTarget
+                // 「仅锁屏」静态桌面分支不响应桌面点击，跳过无意义的 dirty / scheduleFrame 空重绘
+                if (currentMode == 2 && tgt?.applyScope == VivoFlashSpec.APPLY_SCOPE_LOCK_ONLY) {
+                    return@post
+                }
                 val nx = (rawX / w.toFloat()).coerceIn(0f, 1f)
                 val ny = (rawY / h.toFloat()).coerceIn(0f, 1f)
-                if (isDesktopEngine() && currentMode == 2 && tgt?.family == VivoFlashSpec.FAMILY_LIQUID) {
+                if (isDesktopEngine() &&
+                    currentMode == 2 &&
+                    tgt?.family == VivoFlashSpec.FAMILY_LIQUID &&
+                    tgt.applyScope != VivoFlashSpec.APPLY_SCOPE_LOCK_ONLY
+                ) {
                     when (action) {
                         MotionEvent.ACTION_DOWN -> {
                             desktopDownX = rawX
@@ -526,7 +600,8 @@ class VivoWallpaperService : WallpaperService() {
         }
 
         override fun onDestroy() {
-            runCatching { unregisterReceiver(controlReceiver) }
+            runCatching { unregisterReceiver(moduleControlReceiver) }
+            runCatching { unregisterReceiver(systemUiBridgeReceiver) }
             runCatching { unregisterReceiver(systemReceiver) }
             runCatching { displayManager?.unregisterDisplayListener(this) }
             // 单向销毁协议：先在主线程停控并注销传感器，再阻塞等 GL 线程释放场景与 EGL，彻底消除 AB-BA 死锁
@@ -596,6 +671,30 @@ class VivoWallpaperService : WallpaperService() {
             if (visible && surfaceReady) {
                 dirty = true
                 scheduleFrame()
+            }
+        }
+
+        private fun renderHiddenUnlockPreArm(arm: Boolean) {
+            if (destroyed || visible || !surfaceReady) return
+            val tgt = activeTarget ?: return
+            if (tgt.texStyle <= VivoFlashSpec.TEX_STYLE_NONE || tgt.texScope != VivoFlashSpec.TEX_SCOPE_LOCK) return
+            val d = display ?: return
+            val es = eglSurface ?: return
+            val c = context ?: return
+            val sc = scene ?: return
+            if (!EGL14.eglMakeCurrent(d, es, es, c)) return
+            runCatching {
+                val now = System.nanoTime()
+                val drew = if (arm) {
+                    sc.preArmUnlockDissolve(now)
+                } else {
+                    sc.clearUnlockDissolvePreArm(now)
+                }
+                if (drew) {
+                    EGL14.eglSwapBuffers(d, es)
+                }
+            }.onFailure {
+                Log.w(tag, "Vivo hidden unlock pre-arm failed (arm=$arm)", it)
             }
         }
 
@@ -780,10 +879,20 @@ class VivoWallpaperService : WallpaperService() {
                         }
                     }
                 }
-                val created: VivoScene = if (next.family == VivoFlashSpec.FAMILY_LIQUID) {
-                    VivoLiquidScene(runtime, next, screenW, screenH, currentMode, onInvalidate)
-                } else {
-                    VivoFlashScene(this@VivoWallpaperService, runtime, next, screenW, screenH, currentMode, onInvalidate)
+                val lockEngine = isLockscreenEngine()
+                val pureDesktopStatic = !lockEngine &&
+                    isDesktopEngine() &&
+                    next.applyScope == VivoFlashSpec.APPLY_SCOPE_LOCK_ONLY
+                val created: VivoScene = when {
+                    pureDesktopStatic -> VivoGlassDesktopScene(
+                        runtime, next, screenW, screenH, currentMode, onInvalidate,
+                    )
+                    next.family == VivoFlashSpec.FAMILY_LIQUID -> VivoLiquidScene(
+                        runtime, next, screenW, screenH, currentMode, lockEngine, onInvalidate,
+                    )
+                    else -> VivoFlashScene(
+                        this@VivoWallpaperService, runtime, next, screenW, screenH, currentMode, lockEngine, onInvalidate,
+                    )
                 }
                 scene = created
                 sceneRef = created

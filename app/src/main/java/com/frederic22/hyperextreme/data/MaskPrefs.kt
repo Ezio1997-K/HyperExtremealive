@@ -486,6 +486,22 @@ class MaskPrefs(context: Context) {
         prefs.edit().putBoolean(KEY_INFINITY_GYRO, value).commit()
     }
 
+    /** Infinity S8 星云星星数量档位（默认 6000 / 较高 10000 / 极高 14004）。 */
+    val infinityStarCount: Int
+        get() = normalizeInfinityStarCount(prefs.getInt(KEY_INFINITY_STAR_COUNT, INFINITY_STAR_DEFAULT))
+
+    fun setInfinityStarCount(value: Int) {
+        prefs.edit().putInt(KEY_INFINITY_STAR_COUNT, normalizeInfinityStarCount(value)).commit()
+    }
+
+    /** Infinity S8 星云视觉增强开关（默认开：满屏繁星 + 桌面柔和星云底纹与 3D 视差光带）。 */
+    val infinityS8Enhanced: Boolean
+        get() = prefs.getBoolean(KEY_INFINITY_S8_ENHANCED, true)
+
+    fun setInfinityS8Enhanced(value: Boolean) {
+        prefs.edit().putBoolean(KEY_INFINITY_S8_ENHANCED, value).commit()
+    }
+
     /** Infinity 壁纸基准指纹。 */
     val infinityWallpaperFp: String
         get() = prefs.getString(KEY_INFINITY_FP, "").orEmpty()
@@ -1417,6 +1433,20 @@ class MaskPrefs(context: Context) {
         const val KEY_INFINITY_DARK = "infinity_dark"
         const val KEY_INFINITY_GESTURE = "infinity_gesture"
         const val KEY_INFINITY_GYRO = "infinity_gyro"
+        const val KEY_INFINITY_STAR_COUNT = "infinity_star_count"
+        const val KEY_INFINITY_S8_ENHANCED = "infinity_s8_enhanced"
+        const val INFINITY_STAR_DEFAULT = 6000
+        const val INFINITY_STAR_HIGH = 10000
+        const val INFINITY_STAR_ULTRA = 14004
+        private val INFINITY_STAR_CHOICES = intArrayOf(
+            INFINITY_STAR_DEFAULT,
+            INFINITY_STAR_HIGH,
+            INFINITY_STAR_ULTRA,
+        )
+
+        fun normalizeInfinityStarCount(value: Int): Int =
+            if (value in INFINITY_STAR_CHOICES) value else INFINITY_STAR_DEFAULT
+
         const val KEY_INFINITY_FP = "infinity_wallpaper_fp"
         const val KEY_INFINITY_SCROLL_BACKUP = "infinity_scroll_backup"
 

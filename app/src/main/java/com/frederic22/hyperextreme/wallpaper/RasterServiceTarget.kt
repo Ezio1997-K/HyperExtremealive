@@ -43,23 +43,31 @@ internal object RasterServiceTarget {
         transition: Int = 0,
         settle: Boolean = true,
         mirror: Boolean = true,
-    ) {
-        runCatching {
-            val json = org.json.JSONObject()
+        bumpContent: Boolean = true,
+    ): Boolean {
+        val payload = runCatching {
+            val now = System.currentTimeMillis()
+            val contentVer = if (bumpContent) now else readContentVer(ctx)
+            org.json.JSONObject()
                 .put("key", key)
                 .put("panDeg", panDeg.coerceIn(15, 60))
                 .put("transition", transition.coerceIn(0, com.frederic22.hyperextreme.data.MaskPrefs.RASTER_TRANSITION_MAX))
                 .put("settle", settle)
                 .put("mirror", mirror)
-                .put("at", System.currentTimeMillis())
-            val f = tmp(ctx)
-            f.writeText(json.toString())
-            if (!f.renameTo(file(ctx))) {
-                file(ctx).writeText(json.toString())
-                f.delete()
-            }
-        }
+                .put("contentVer", contentVer)
+                .put("at", now)
+                .toString()
+        }.getOrNull() ?: return false
+        return SpatialServiceTarget.writeAtomically(file(ctx), tmp(ctx), payload)
     }
+
+    /** 内容版本号（切卡或编辑当前组 ✓ 保存时递增；仅调实时参数时保持不变）。 */
+    fun readContentVer(ctx: Context): Long = runCatching {
+        val f = file(ctx)
+        if (!f.isFile) return 0L
+        val j = org.json.JSONObject(f.readText())
+        if (j.has("contentVer")) j.optLong("contentVer", 0L) else j.optLong("at", 0L)
+    }.getOrDefault(0L)
 
     /** 读当前配置：组 id 与角度；没有 / 内容坏了返回 null / 默认 25。 */
     fun readPanDeg(ctx: Context): Int = runCatching {

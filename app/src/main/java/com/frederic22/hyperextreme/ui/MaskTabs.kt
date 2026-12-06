@@ -113,6 +113,8 @@ import com.frederic22.hyperextreme.data.MiuiWallpaperPackageName
 import com.frederic22.hyperextreme.data.RasterStore
 import com.frederic22.hyperextreme.data.SystemUiPackageName
 import com.frederic22.hyperextreme.hook.HookRuntime
+import com.frederic22.hyperextreme.screenoff.ScreenOffConfig
+import com.frederic22.hyperextreme.screenoff.ScreenOffPrefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -168,6 +170,7 @@ internal fun HomeTab(
     // 4 次 `getWallpaperInfo`，一次翻页就够掉一帧。ON_RESUME 仍走 `current` 强制检测：
     // 它早于首帧，卡片文字的即时性不变。
     var running by remember { mutableStateOf(WallpaperConflict.cached(context, state)) }
+    var screenOff by remember { mutableStateOf(ScreenOffPrefs.load(context)) }
     // 「主页背景同步应用状态」的重算标记（2026-11-25 用户报「同一条链里换组合不刷新」）：
     // `RunningWallpaper` 只带 chain + mode，同一个链里换 key / id 时它**不变** ⇒ 拿它当
     // 刷新判据不可靠。二级页是独立 Activity，切完组合回主页必走 ON_RESUME，
@@ -178,6 +181,7 @@ internal fun HomeTab(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 running = WallpaperConflict.current(context, state)
+                screenOff = ScreenOffPrefs.load(context)
                 coverEpoch++
             }
         }
@@ -354,6 +358,7 @@ internal fun HomeTab(
             // 「当前运行」卡：**常驻**（2026-11-24）—— 没有应用时显示空态并跳「功能」页签。
             RunningWallpaperCard(
                 current = running,
+                screenOff = screenOff,
                 onOpen = onOpen,
                 onGoFunction = onGoFunction,
                 cardModifier = cardBlur,
@@ -474,6 +479,11 @@ internal fun FunctionHome(onOpen: (DetailPage) -> Unit) {
         )
         AppEntryCard(
             packageName = SystemUiPackageName,
+            title = "熄屏特效",
+            onClick = { onOpen(DetailPage.ScreenOffFx) },
+        )
+        AppEntryCard(
+            packageName = SystemUiPackageName,
             title = "系统界面",
             onClick = { onOpen(DetailPage.SystemUi) },
         )
@@ -562,14 +572,16 @@ private fun AppEntryCard(packageName: String, title: String, onClick: () -> Unit
 @Composable
 private fun RunningWallpaperCard(
     current: RunningWallpaper?,
+    screenOff: ScreenOffConfig,
     onOpen: (DetailPage) -> Unit,
     onGoFunction: () -> Unit,
     /** 卡片磨砂装饰（2026-11-25）。主页传 `rememberGlassCardModifier(wallpaper)`；默认无。 */
     cardModifier: Modifier = Modifier,
 ) {
     val haptic = rememberClickHaptic()
-    // 空态（2026-11-24）：**无 icon**，整行可点 → 切「功能」页签。
-    if (current == null) {
+
+    // 1) 无已应用壁纸 + 未应用熄屏特效：保留原空态（无 icon，点卡片切「功能」页签）。
+    if (current == null && !screenOff.enabled) {
         Card(
             modifier = Modifier
                 .fillMaxWidth()
@@ -607,7 +619,53 @@ private fun RunningWallpaperCard(
         }
         return
     }
-    // 图标用功能页那张卡同一个系统图标：视差挂 aod，其余三条挂壁纸服务。
+
+    // 2) 仅应用熄屏特效（无在运行壁纸链）：使用 SystemUI 图标，点击直达熄屏特效二级页。
+    if (current == null) {
+        val icon = rememberAppIcon(SystemUiPackageName)
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp)
+                .padding(top = 12.dp)
+                .then(cardModifier),
+            colors = CardDefaults.defaultColors(Color.Transparent, MiuixTheme.colorScheme.onSurface),
+            insideMargin = PaddingValues(0.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { haptic(); onOpen(DetailPage.ScreenOffFx) }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (icon != null) {
+                    Image(
+                        bitmap = icon,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(10.dp)),
+                    )
+                    Spacer(Modifier.width(14.dp))
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "当前应用（熄屏特效）", style = MiuixTheme.textStyles.headline1)
+                }
+                Spacer(Modifier.width(8.dp))
+                Image(
+                    imageVector = ChevronForwardIcon,
+                    contentDescription = null,
+                    colorFilter = ColorFilter.tint(MiuixTheme.colorScheme.onSurfaceVariantActions),
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        return
+    }
+
+    // 3) 有在运行壁纸链：与 Alive / Alive动态 / Infinity 严格互斥（不拼接）；
+    //    其余兼容链（视差 / 空间 / 光栅 / Vivo 闪卡 / Vivo 液态）叠加显示 `+ 熄屏特效`。
     val pkg = when (current.chain) {
         WallpaperChain.PARALLAX -> AodPackageName
         else -> MiuiWallpaperPackageName
@@ -622,6 +680,15 @@ private fun RunningWallpaperCard(
         WallpaperChain.INFINITY -> DetailPage.InfinityWallpaper
         WallpaperChain.VIVO_FLASH -> DetailPage.VivoFlashWallpaper
         WallpaperChain.VIVO_LIQUID -> DetailPage.VivoLiquidWallpaper
+    }
+    val screenOffCompatible = screenOff.enabled &&
+        current.chain != WallpaperChain.ALIVE &&
+        current.chain != WallpaperChain.ALIVE_DYNAMIC &&
+        current.chain != WallpaperChain.INFINITY
+    val title = if (screenOffCompatible) {
+        "当前应用（${current.label} + 熄屏特效）"
+    } else {
+        "当前应用（${current.label}）"
     }
     val summary = when (current.chain) {
         WallpaperChain.SPATIAL, WallpaperChain.RASTER ->
@@ -656,7 +723,7 @@ private fun RunningWallpaperCard(
                 Spacer(Modifier.width(14.dp))
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(text = "当前应用（${current.label}）", style = MiuixTheme.textStyles.headline1)
+                Text(text = title, style = MiuixTheme.textStyles.headline1)
                 if (summary != null) {
                     Spacer(Modifier.height(2.dp))
                     Text(
@@ -1044,9 +1111,6 @@ internal fun ParallaxBgDetail(state: MaskUiState, onPick: () -> Unit) {
     // 生效中不许动选图 / 清空（用户 2026-10-12 定：只有非替换状态下才能动选图）。
     val editable = !busy && !state.parallaxActive
 
-    // 功能冲突弹窗（2026-11-04 起三侧统一：空间 / 光栅任一在跑都不许应用）
-    var showConflict by remember { mutableStateOf(false) }
-    var conflictOther by remember { mutableStateOf<RunningWallpaper?>(null) }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1098,14 +1162,16 @@ internal fun ParallaxBgDetail(state: MaskUiState, onPick: () -> Unit) {
                             // **最后**才查互斥：激活 / busy 这些「本来就能不能开」的条件
                             // 已经过了（它们不满足时自己会弹 toast），这时才轮到外部状态。
                             else -> {
-                                // 统一检测（空间 / 光栅，含两种挂载模式）；
-                                // 「正在运行的名字要对」—— 文案由实际命中的那条拼。
-                                val other = WallpaperConflict.running(ctx, state, WallpaperChain.PARALLAX)
-                                if (other != null) {
-                                    conflictOther = other
-                                    showConflict = true
-                                } else {
-                                    state.enableParallax()
+                                scope.launch {
+                                    if (!WallpaperConflict.disableAllOthers(
+                                            ctx, state, WallpaperChain.PARALLAX,
+                                        )
+                                    ) {
+                                        return@launch
+                                    }
+                                    com.frederic22.hyperextreme.data.WallpaperProc.applyWhenReady(ctx) {
+                                        state.enableParallax()
+                                    }
                                 }
                             }
                         }
@@ -1138,23 +1204,6 @@ internal fun ParallaxBgDetail(state: MaskUiState, onPick: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
         )
     }
-
-    // 功能冲突弹窗（常驻组合树、用 show 控制）。「关闭」只关空间壁纸、
-    // **不继续**本次替换；要再点一次「立即替换」才生效（用户 2026-10-29 定）。
-    FeatureConflictDialog(
-        show = showConflict,
-        summary = conflictOther?.let { WallpaperConflict.summary(it, WallpaperChain.PARALLAX) } ?: "",
-        onDismissRequest = {
-            showConflict = false
-            conflictOther = null
-        },
-        onConfirmClose = {
-            val other = conflictOther
-            showConflict = false
-            conflictOther = null
-            if (other != null) scope.launch { WallpaperConflict.disable(ctx, state, other) }
-        },
-    )
 }
 
 /**
@@ -2012,8 +2061,9 @@ internal fun AboutTab(
         // demo：背景的动态流动随滚动整体渐隐。
         alpha = { 1f - progress() },
     ) {
-        // 固定的大标题区（demo 的 Column 在 LazyColumn 之外）：**位置不动**，只按进度渐隐。
+        // 固定的大标题区（demo 的 Column 在 LazyColumn 之外）：**位置不动**，只按进度渐隐，居中对齐模块名与版本号。
         Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = LocalTopBarHeight.current + topGap)
@@ -2024,6 +2074,7 @@ internal fun AboutTab(
                 text = stringResource(R.string.app_name),
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
                 modifier = Modifier
                     .graphicsLayer {
                         // demo：大标题 0.20 → 0.35 淡出 + 缩到 95%
@@ -2045,6 +2096,7 @@ internal fun AboutTab(
                 text = appVersionLabel(context),
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 fontSize = 16.sp,
+                textAlign = TextAlign.Center,
                 modifier = Modifier
                     .padding(top = 16.dp)
                     .graphicsLayer {

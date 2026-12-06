@@ -80,3 +80,18 @@
 -keep class com.frederic22.hyperextreme.vivo.VivoWallpaperSetter {
     public static void main(java.lang.String[]);
 }
+
+# ── Alive 无缝换图协调（不触碰 AliveRenderer.kt 源码，由 HookEntry 在同 FIFO Handler 上延后撤旧层）──
+-keepclassmembers class com.frederic22.hyperextreme.hook.AliveRenderer {
+    android.os.Handler handler;
+    java.util.ArrayList mounts;
+    android.opengl.EGLDisplay display;
+    int swapLock;
+    int swapDesk;
+}
+-keepclassmembers class com.frederic22.hyperextreme.hook.AliveRenderer$Mount {
+    boolean locked;
+    android.view.SurfaceControl sc;
+    android.view.Surface surface;
+    android.opengl.EGLSurface eglSurface;
+}

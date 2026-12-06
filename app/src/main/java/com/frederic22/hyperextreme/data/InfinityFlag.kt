@@ -33,6 +33,12 @@ object InfinityFlag {
     /** Infinity 专属息屏曝光倍率（"0" = 关闭/跟随原生；"0.25" ~ "5.00" = 自定义曝光倍率）。 */
     const val PROP_AOD_BRIGHTNESS = "debug.hyperextreme.infinity_aod_brightness"
 
+    /** Infinity S8 星云星星数量（6000 = 默认 / 10000 = 较高 / 14004 = 极高）。 */
+    const val PROP_STAR_COUNT = "debug.hyperextreme.infinity_star_count"
+
+    /** Infinity S8 星云视觉增强开关（1 = 增强，0 = 原版对照，默认 1）。 */
+    const val PROP_S8_ENHANCED = "debug.hyperextreme.infinity_s8_enhanced"
+
     /** 渲染器是否真的已挂载并出帧（1 = 运行中，诊断用）。 */
     const val PROP_RENDERING = "debug.hyperextreme.infinity_rendering"
 
@@ -68,15 +74,20 @@ object InfinityFlag {
         gesture: Boolean = true,
         gyro: Boolean = true,
         aodBrightness: Float = 0f,
+        starCount: Int = MaskPrefs.INFINITY_STAR_DEFAULT,
+        s8Enhanced: Boolean = true,
     ) {
         stateGeneration.incrementAndGet()
         val brightStr = formatBrightness(active, aodBrightness)
+        val normStars = MaskPrefs.normalizeInfinityStarCount(starCount)
         val script = "setprop $PROP_ACTIVE ${if (active) 1 else 0}; " +
             "setprop $PROP_VARIANT ${if (active) variant else 0}; " +
             "setprop $PROP_DARK ${if (dark) 1 else 0}; " +
             "setprop $PROP_GESTURE ${if (gesture) 1 else 0}; " +
             "setprop $PROP_GYRO ${if (gyro) 1 else 0}; " +
-            "setprop $PROP_AOD_BRIGHTNESS $brightStr"
+            "setprop $PROP_AOD_BRIGHTNESS $brightStr; " +
+            "setprop $PROP_STAR_COUNT $normStars; " +
+            "setprop $PROP_S8_ENHANCED ${if (s8Enhanced) 1 else 0}"
         serialExecutor.execute {
             val r = runCatching { RootShell.run(script) }.getOrNull()
             if (r == null || !r.ok) {
@@ -99,15 +110,20 @@ object InfinityFlag {
         gesture: Boolean,
         gyro: Boolean,
         aodBrightness: Float,
+        starCount: Int = MaskPrefs.INFINITY_STAR_DEFAULT,
+        s8Enhanced: Boolean = true,
     ) {
         if (expectedVariant <= 0) return
         val app = ctx.applicationContext ?: ctx
         val gen = stateGeneration.get()
         val brightStr = formatBrightness(active = true, aodBrightness = aodBrightness)
+        val normStars = MaskPrefs.normalizeInfinityStarCount(starCount)
         val script = "setprop $PROP_DARK ${if (dark) 1 else 0}; " +
             "setprop $PROP_GESTURE ${if (gesture) 1 else 0}; " +
             "setprop $PROP_GYRO ${if (gyro) 1 else 0}; " +
-            "setprop $PROP_AOD_BRIGHTNESS $brightStr"
+            "setprop $PROP_AOD_BRIGHTNESS $brightStr; " +
+            "setprop $PROP_STAR_COUNT $normStars; " +
+            "setprop $PROP_S8_ENHANCED ${if (s8Enhanced) 1 else 0}"
         serialExecutor.execute {
             if (gen != stateGeneration.get()) return@execute
             val persisted = runCatching { MaskPrefs(app).infinityActiveVariant }.getOrDefault(0)

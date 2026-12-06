@@ -11,6 +11,7 @@ import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES20
+import android.os.FileObserver
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -112,6 +113,7 @@ class SpatialWallpaperService : WallpaperService() {
         private var screenW = 0
         private var screenH = 0
         private var surfaceReady = false
+        private var pendingContentReload = false
         private var visible = false
         private var destroyed = false
 
@@ -135,6 +137,7 @@ class SpatialWallpaperService : WallpaperService() {
         // ── 传感器 ──
         private var sm: SensorManager? = null
         private var gyroListener: SensorEventListener? = null
+        private var targetObserver: FileObserver? = null
 
         // ─────────────────────────── 生命周期 ───────────────────────────
 
@@ -143,6 +146,54 @@ class SpatialWallpaperService : WallpaperService() {
             if (android.os.Build.VERSION.SDK_INT >= 34) {
                 runCatching { log("wallpaperFlags=${wallpaperFlags}") }
             }
+            startTargetWatch()
+        }
+
+        /**
+         * 监听 [SpatialServiceTarget] 变化：服务态切换卡片或编辑当前图显示区域保存后，
+         * 无需跳转系统壁纸页、无需熄屏再亮，立即热重载层图或裁剪参数并重绘。
+         */
+        @Suppress("DEPRECATION")
+        private fun startTargetWatch() {
+            if (targetObserver != null) return
+            val obs = object : FileObserver(
+                applicationContext.filesDir.absolutePath,
+                CLOSE_WRITE or MOVED_TO,
+            ) {
+                override fun onEvent(event: Int, path: String?) {
+                    if (path == null) return
+                    if (path != SpatialServiceTarget.NAME &&
+                        path != "${SpatialServiceTarget.NAME}.tmp"
+                    ) return
+                    gl?.post {
+                        if (destroyed) return@post
+                        runCatching {
+                            if (!hasCurrentEglContext()) {
+                                pendingContentReload = true
+                                return@post
+                            }
+                            ensureContent(force = false)
+                            if (surfaceReady) drawFrame()
+                        }
+                    }
+                }
+            }
+            runCatching { obs.startWatching() }
+            targetObserver = obs
+        }
+
+        private fun hasCurrentEglContext(): Boolean =
+            surfaceReady &&
+                display != null &&
+                surface != null &&
+                surface != EGL14.EGL_NO_SURFACE &&
+                context != null &&
+                context != EGL14.EGL_NO_CONTEXT &&
+                EGL14.eglGetCurrentContext() != EGL14.EGL_NO_CONTEXT
+
+        private fun stopTargetWatch() {
+            runCatching { targetObserver?.stopWatching() }
+            targetObserver = null
         }
 
         override fun onSurfaceCreated(holder: SurfaceHolder) {
@@ -150,8 +201,9 @@ class SpatialWallpaperService : WallpaperService() {
             h.post {
                 runCatching {
                     ensureEgl(holder)
-                    ensureContent(force = false)
                     surfaceReady = true
+                    val needForce = pendingContentReload
+                    ensureContent(force = needForce)
                     // 首帧：避免系统先给一帧黑
                     if (visible) drawFrame()
                 }.onFailure { log("onSurfaceCreated 失败：${it.javaClass.simpleName}: ${it.message}") }
@@ -195,8 +247,13 @@ class SpatialWallpaperService : WallpaperService() {
                 val h = gl ?: return
                 h.post {
                     runCatching {
+                        if (!hasCurrentEglContext()) {
+                            pendingContentReload = true
+                            return@post
+                        }
                         // 回到前台：配置可能变了（用户换了图），先对一次
-                        ensureContent(force = false)
+                        val needForce = pendingContentReload
+                        ensureContent(force = needForce)
                         resetAttitudeIfNeeded()
                         if (surfaceReady) drawFrame()
                     }
@@ -209,6 +266,7 @@ class SpatialWallpaperService : WallpaperService() {
 
         override fun onDestroy() {
             log("Engine onDestroy")
+            stopTargetWatch()
             destroyed = true
             visible = false
             unregisterSensor()
@@ -469,6 +527,10 @@ class SpatialWallpaperService : WallpaperService() {
          * 系统不会通知壁纸进程，只能靠这个。
          */
         private fun ensureContent(force: Boolean) {
+            if (!hasCurrentEglContext()) {
+                pendingContentReload = true
+                return
+            }
             val ctx = applicationContext
             val key = SpatialServiceTarget.readKey(ctx)
             if (key == null) {
@@ -476,6 +538,9 @@ class SpatialWallpaperService : WallpaperService() {
                     log("目标被清空 → 释放纹理")
                     dropTextures()
                 }
+                loadedKey = null
+                loadedStamp = 0L
+                pendingContentReload = false
                 return
             }
             val stamp = SpatialServiceTarget.stamp(ctx)
@@ -486,77 +551,143 @@ class SpatialWallpaperService : WallpaperService() {
             if (!force && key == loadedKey && stamp == loadedStamp &&
                 cropStamp == loadedCropStamp
             ) {
+                pendingContentReload = false
                 return
             }
-            // 先更新 crop（**不重载纹理**）：改裁剪只是换两个 uniform，
-            // 走下面那条路会白读三张层图（每张上千像素），明显卡一下。
-            val cropUpdated = cropStamp != loadedCropStamp
-            if (cropUpdated) {
-                val crop = com.frederic22.hyperextreme.spatial.SpatialCrop.read(ctx, key)
-                cropScale = com.frederic22.hyperextreme.spatial.SpatialCrop.scaleOf(crop)
-                cropOffX = com.frederic22.hyperextreme.spatial.SpatialCrop.offsetXOf(crop)
-                cropOffY = com.frederic22.hyperextreme.spatial.SpatialCrop.offsetYOf(crop)
-                loadedCropStamp = cropStamp
-                log("显示区域：zoom=${crop.zoom} c=(${crop.cx}, ${crop.cy})")
+            val needLayerReload = force || key != loadedKey || stamp != loadedStamp
+            val cropChanged = cropStamp != loadedCropStamp || key != loadedKey
+            val nextCrop = if (cropChanged) {
+                com.frederic22.hyperextreme.spatial.SpatialCrop.read(ctx, key)
+            } else {
+                null
             }
-            // 只有 key / target 变了才需要重载层图；单纯 crop 变化到此为止
-            // （调用方紧接着会 drawFrame，用新 uniform 出帧）。
-            if (!force && key == loadedKey && stamp == loadedStamp) return
+            // 仅裁剪变化（同一 key & stamp）：不重载纹理，直接提交新 uniform 并返回。
+            if (!needLayerReload) {
+                if (nextCrop != null) {
+                    cropScale = com.frederic22.hyperextreme.spatial.SpatialCrop.scaleOf(nextCrop)
+                    cropOffX = com.frederic22.hyperextreme.spatial.SpatialCrop.offsetXOf(nextCrop)
+                    cropOffY = com.frederic22.hyperextreme.spatial.SpatialCrop.offsetYOf(nextCrop)
+                    loadedCropStamp = cropStamp
+                    log("显示区域：zoom=${nextCrop.zoom} c=(${nextCrop.cx}, ${nextCrop.cy})")
+                }
+                pendingContentReload = false
+                return
+            }
             val dir = File(SpatialDepth.cacheRoot(ctx), key)
             if (!SpatialLayers.hasLayers(dir)) {
                 log("层图不存在：$key")
-                loadedKey = key
-                loadedStamp = stamp
+                pendingContentReload = false
                 return
             }
-            loadLayers(dir, key)
-            loadedKey = key
-            loadedStamp = stamp
+            // 仅当新层图全部上传成功后，才一次性原子提交新纹理、裁剪参数与版本号，
+            // 避免加载失败时把新图的 crop 错配到旧图纹理上。
+            if (loadLayers(dir, key)) {
+                if (nextCrop != null) {
+                    cropScale = com.frederic22.hyperextreme.spatial.SpatialCrop.scaleOf(nextCrop)
+                    cropOffX = com.frederic22.hyperextreme.spatial.SpatialCrop.offsetXOf(nextCrop)
+                    cropOffY = com.frederic22.hyperextreme.spatial.SpatialCrop.offsetYOf(nextCrop)
+                    loadedCropStamp = cropStamp
+                    log("显示区域：zoom=${nextCrop.zoom} c=(${nextCrop.cx}, ${nextCrop.cy})")
+                }
+                loadedKey = key
+                loadedStamp = stamp
+                pendingContentReload = false
+            }
         }
 
-        private fun loadLayers(dir: File, key: String) {
+        /**
+         * 原子上传新层图：
+         * 1. 严格要求成功层数等于 `meta.json` 声明层数，禁止缺层半提交；
+         * 2. 每个 `glGenTextures` 产生的句柄立刻加入 `allocatedTex` 失败回收表，杜绝 GL 纹理泄漏；
+         * 3. 每个解码 Bitmap 统一在 `finally` 中 `recycle()`；
+         * 4. 全部层与深度纹理校验通过后再一次性替换并释放旧纹理，失败则保留旧画面与全部旧状态。
+         */
+        private fun loadLayers(dir: File, key: String): Boolean {
+            if (!hasCurrentEglContext()) return false
             val layersDir = SpatialLayers.layersDir(dir)
-            dropTextures()
-            runCatching {
+            val allocatedTex = ArrayList<Int>(SpatialGlCore.MAX_LAYERS + 1)
+            val newTex = ArrayList<Int>(SpatialGlCore.MAX_LAYERS)
+            var newDepthTex = 0
+            return try {
+                // 清理进入前的遗留 GL 错误，避免干扰本次上传校验
+                while (GLES20.glGetError() != GLES20.GL_NO_ERROR) {
+                    // drain
+                }
                 val meta = File(layersDir, "meta.json")
                 var count = SpatialGlCore.MAX_LAYERS
+                var nextBodyK = bodyK
                 if (meta.isFile) {
                     val j = org.json.JSONObject(meta.readText())
                     count = j.optInt("layers", SpatialGlCore.MAX_LAYERS)
                         .coerceIn(1, SpatialGlCore.MAX_LAYERS)
-                    bodyK = j.optDouble("bodyK", 0.35).toFloat().coerceIn(0f, 1f)
+                    nextBodyK = j.optDouble("bodyK", 0.35).toFloat().coerceIn(0f, 1f)
                 }
-                val tex = IntArray(count)
-                var loaded = 0
+                var nextW = 0
+                var nextH = 0
+                var nextPremul = true
                 for (i in 0 until count) {
                     val f = File(layersDir, "layer$i.png")
-                    if (!f.isFile) break
-                    val bmp = BitmapFactory.decodeFile(f.absolutePath) ?: break
-                    if (i == 0) {
-                        layerW = bmp.width
-                        layerH = bmp.height
-                        isPremultiplied = bmp.isPremultiplied
+                    check(f.isFile) { "缺少声明的 layer$i.png（共 $count 层）" }
+                    val bmp = BitmapFactory.decodeFile(f.absolutePath)
+                        ?: error("解码 layer$i.png 失败")
+                    val tid = try {
+                        if (i == 0) {
+                            nextW = bmp.width
+                            nextH = bmp.height
+                            nextPremul = bmp.isPremultiplied
+                        }
+                        uploadTexture(bmp, allocatedTex)
+                    } finally {
+                        bmp.recycle()
                     }
-                    tex[i] = uploadTexture(bmp)
-                    bmp.recycle()
-                    loaded++
+                    check(tid != 0 && GLES20.glGetError() == GLES20.GL_NO_ERROR) {
+                        "layer$i 纹理上传失败(tid=$tid)"
+                    }
+                    newTex.add(tid)
                 }
-                check(loaded > 0) { "一张层图都没读到" }
-                textures = if (loaded == count) tex else tex.copyOf(loaded)
-                layerCount = loaded
+                check(newTex.size == count) {
+                    "层数不完整：loaded=${newTex.size} expected=$count"
+                }
                 val d = File(layersDir, "depth.png")
-                depthTex = if (d.isFile) {
-                    // 必须显式 ARGB_8888：默认可能解成 RGB_565，G 通道只剩 6 bit
-                    //（主体场精度掉到 1/64 ⇒ 位移出现台阶）。
+                if (d.isFile) {
                     val opt = BitmapFactory.Options().apply {
                         inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
                     }
-                    BitmapFactory.decodeFile(d.absolutePath, opt)?.let { b ->
-                        val t = uploadDepth(b); b.recycle(); t
-                    } ?: 0
-                } else 0
-                log("层图 OK key=$key layers=$loaded ${layerW}x$layerH depth=${depthTex != 0}")
-            }.onFailure { log("层图加载失败：${it.javaClass.simpleName}: ${it.message}") }
+                    val dbmp = BitmapFactory.decodeFile(d.absolutePath, opt)
+                        ?: error("解码 depth.png 失败")
+                    newDepthTex = try {
+                        uploadDepth(dbmp, allocatedTex)
+                    } finally {
+                        dbmp.recycle()
+                    }
+                    check(newDepthTex != 0 && GLES20.glGetError() == GLES20.GL_NO_ERROR) {
+                        "depth 纹理上传失败(tid=$newDepthTex)"
+                    }
+                }
+                val oldTextures = textures
+                val oldDepth = depthTex
+                textures = newTex.toIntArray()
+                depthTex = newDepthTex
+                layerCount = newTex.size
+                layerW = nextW
+                layerH = nextH
+                isPremultiplied = nextPremul
+                bodyK = nextBodyK
+                oldTextures.forEach { runCatching { GLES20.glDeleteTextures(1, intArrayOf(it), 0) } }
+                if (oldDepth != 0) {
+                    runCatching { GLES20.glDeleteTextures(1, intArrayOf(oldDepth), 0) }
+                }
+                log("层图 OK key=$key layers=${newTex.size} ${layerW}x$layerH depth=${depthTex != 0}")
+                true
+            } catch (t: Throwable) {
+                allocatedTex.forEach { tid ->
+                    if (tid != 0) {
+                        runCatching { GLES20.glDeleteTextures(1, intArrayOf(tid), 0) }
+                    }
+                }
+                log("层图加载失败（保留旧纹理与旧裁剪）：${t.javaClass.simpleName}: ${t.message}")
+                false
+            }
         }
 
         private fun dropTextures() {
@@ -569,16 +700,21 @@ class SpatialWallpaperService : WallpaperService() {
             layerCount = 0
         }
 
-        private fun uploadTexture(bmp: android.graphics.Bitmap): Int {
+        private fun uploadTexture(
+            bmp: android.graphics.Bitmap,
+            allocatedTex: MutableList<Int>,
+        ): Int {
             val t = IntArray(1)
             GLES20.glGenTextures(1, t, 0)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, t[0])
+            val tid = t[0]
+            if (tid != 0) allocatedTex.add(tid)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tid)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
             android.opengl.GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
-            return t[0]
+            return tid
         }
 
         /**
@@ -592,7 +728,10 @@ class SpatialWallpaperService : WallpaperService() {
          * 2. **`GL_UNPACK_ALIGNMENT` 必须临时设成 1** —— 每行 2×w 字节（w=1022 ⇒ 2044）
          *    不是 4 的倍数，默认对齐 4 会让**整场错行**，读出来是乱码。
          */
-        private fun uploadDepth(bmp: android.graphics.Bitmap): Int {
+        private fun uploadDepth(
+            bmp: android.graphics.Bitmap,
+            allocatedTex: MutableList<Int>,
+        ): Int {
             val w = bmp.width
             val h = bmp.height
             val argb = IntArray(w * h)
@@ -605,18 +744,23 @@ class SpatialWallpaperService : WallpaperService() {
             lum.position(0)
             val t = IntArray(1)
             GLES20.glGenTextures(1, t, 0)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, t[0])
+            val tid = t[0]
+            if (tid != 0) allocatedTex.add(tid)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tid)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
             GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
-            GLES20.glTexImage2D(
-                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE_ALPHA, w, h, 0,
-                GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, lum,
-            )
-            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
-            return t[0]
+            try {
+                GLES20.glTexImage2D(
+                    GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE_ALPHA, w, h, 0,
+                    GLES20.GL_LUMINANCE_ALPHA, GLES20.GL_UNSIGNED_BYTE, lum,
+                )
+            } finally {
+                GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
+            }
+            return tid
         }
 
         // ─────────────────────────── 绘制 ───────────────────────────

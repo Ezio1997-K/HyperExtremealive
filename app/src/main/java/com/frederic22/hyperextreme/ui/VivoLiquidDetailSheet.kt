@@ -121,6 +121,9 @@ internal fun VivoLiquidDetailSheet(
     var liquidAutoMotion by remember { mutableStateOf(false) }
     var wallpaperZoom by remember { mutableStateOf(true) }
     var aodAnimation by remember { mutableStateOf(true) }
+    var applyScope by remember { mutableIntStateOf(VivoFlashSpec.APPLY_SCOPE_BOTH) }
+    var texStyle by remember { mutableIntStateOf(VivoFlashSpec.TEX_STYLE_NONE) }
+    var texScope by remember { mutableIntStateOf(VivoFlashSpec.TEX_SCOPE_DESKTOP) }
     var cropEditing by remember { mutableStateOf(false) }
     var importing by remember { mutableStateOf(false) }
     var segmenting by remember { mutableStateOf(false) }
@@ -158,6 +161,9 @@ internal fun VivoLiquidDetailSheet(
         liquidAutoMotion = p.liquidAutoMotion
         wallpaperZoom = p.wallpaperZoom
         aodAnimation = p.aodAnimation
+        applyScope = VivoFlashSpec.normalizeApplyScope(p.applyScope)
+        texStyle = VivoFlashSpec.normalizeTexStyle(p.texStyle)
+        texScope = VivoFlashSpec.normalizeTexScope(p.texScope)
         cropEditing = false
         maskEditorOpen = false
     }
@@ -321,6 +327,9 @@ internal fun VivoLiquidDetailSheet(
             liquidAutoMotion = liquidAutoMotion,
             wallpaperZoom = wallpaperZoom,
             aodAnimation = aodAnimation,
+            applyScope = applyScope,
+            texStyle = texStyle,
+            texScope = texScope,
         )
         haptic()
         onSave(next)
@@ -347,7 +356,6 @@ internal fun VivoLiquidDetailSheet(
         },
     ) { innerPadding ->
         val glassSurface = rememberGlassCardSurface()
-        val aspect = (screen.width.toFloat() / screen.height.toFloat()).coerceIn(0.38f, 0.7f)
 
         Column(
             modifier = Modifier
@@ -356,98 +364,24 @@ internal fun VivoLiquidDetailSheet(
                 .padding(innerPadding)
                 .padding(bottom = NavBarBottomGap),
         ) {
-            // ── 顶部取景预览卡 ──
-            Box(
-                modifier = Modifier.fillMaxWidth(),
-                contentAlignment = Alignment.Center,
-            ) {
-                var boxSize by remember { mutableStateOf(IntSize.Zero) }
-                val borderColor = if (cropEditing) MiuixTheme.colorScheme.primary else Color.Transparent
-                Box(
-                    modifier = Modifier
-                        .width(168.dp)
-                        .aspectRatio(aspect)
-                        .squircleClip(LIQUID_SHEET_CARD_RADIUS)
-                        .background(glassSurface)
-                        .border(if (cropEditing) 2.dp else 0.dp, borderColor)
-                        .clipToBounds()
-                        .onSizeChanged { boxSize = it }
-                        .then(
-                            if (cropEditing) {
-                                Modifier.pointerInput(previewBmp, boxSize) {
-                                    detectTransformGestures { centroid, pan, zoomChange, _ ->
-                                        val bmp = previewBmp ?: return@detectTransformGestures
-                                        if (boxSize.width <= 0 || boxSize.height <= 0) return@detectTransformGestures
-                                        val vp = VivoPhotoViewport().apply {
-                                            dimensions(bmp.width, bmp.height, boxSize.width, boxSize.height)
-                                            restore(cropX, cropY, cropZoom)
-                                        }
-                                        if (zoomChange != 1f) {
-                                            vp.scale(
-                                                zoomChange,
-                                                (centroid.x / boxSize.width).coerceIn(0f, 1f),
-                                                (centroid.y / boxSize.height).coerceIn(0f, 1f),
-                                            )
-                                        }
-                                        if (pan.x != 0f || pan.y != 0f) {
-                                            vp.drag(pan.x / boxSize.width, pan.y / boxSize.height)
-                                        }
-                                        cropX = vp.centerX()
-                                        cropY = vp.centerY()
-                                        cropZoom = vp.zoom()
-                                    }
-                                }
-                            } else {
-                                Modifier
-                            },
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    val bmp = previewBmp
-                    if (bmp != null && boxSize.width > 0 && boxSize.height > 0) {
-                        val vp = remember(bmp, boxSize, cropX, cropY, cropZoom) {
-                            VivoPhotoViewport().apply {
-                                dimensions(bmp.width, bmp.height, boxSize.width, boxSize.height)
-                                restore(cropX, cropY, cropZoom)
-                            }
-                        }
-                        val baseScale = max(
-                            boxSize.width.toFloat() / bmp.width.toFloat(),
-                            boxSize.height.toFloat() / bmp.height.toFloat(),
-                        )
-                        val renderedW = bmp.width * baseScale * vp.zoom()
-                        val renderedH = bmp.height * baseScale * vp.zoom()
-                        val tx = (0.5f - vp.centerX()) * renderedW
-                        val ty = (0.5f - vp.centerY()) * renderedH
-                        Image(
-                            bitmap = bmp,
-                            contentDescription = "液态壁纸预览",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer {
-                                    scaleX = vp.zoom()
-                                    scaleY = vp.zoom()
-                                    translationX = tx
-                                    translationY = ty
-                                },
-                        )
-                    } else if (bmp != null) {
-                        Image(
-                            bitmap = bmp,
-                            contentDescription = "液态壁纸预览",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    } else {
-                        Text(
-                            text = if (importing) "正在导入…" else "加载中…",
-                            style = MiuixTheme.textStyles.footnote1,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        )
-                    }
-                }
-            }
+            // ── 顶部「锁屏 + 桌面」双卡平铺预览（常规态实时叠加玻璃纹理，取景态临时隐藏纹理辅助对位）──
+            VivoDualPreviewRow(
+                previewBmp = previewBmp,
+                importing = importing,
+                screen = screen,
+                glassSurface = glassSurface,
+                cropEditing = cropEditing,
+                cropX = cropX,
+                cropY = cropY,
+                cropZoom = cropZoom,
+                texStyle = texStyle,
+                texScope = texScope,
+                onCropChange = { x, y, z ->
+                    cropX = x
+                    cropY = y
+                    cropZoom = z
+                },
+            )
 
             // ── 换图与取景操作条 ──
             Spacer(Modifier.height(12.dp))
@@ -605,6 +539,29 @@ internal fun VivoLiquidDetailSheet(
                     },
                     onFinished = {},
                 )
+                VivoOptionDialogRow(
+                    title = "应用范围",
+                    options = VivoFlashSpec.applyScopeLabels,
+                    selectedIndex = applyScope,
+                    enabled = !importing && !segmenting && !computingDepth,
+                    onSelect = { applyScope = it },
+                )
+                VivoOptionDialogRow(
+                    title = "玻璃纹理",
+                    options = VivoFlashSpec.texStyleLabels,
+                    selectedIndex = texStyle,
+                    enabled = !importing && !segmenting && !computingDepth,
+                    onSelect = { next -> texStyle = next },
+                )
+                if (texStyle > VivoFlashSpec.TEX_STYLE_NONE) {
+                    VivoOptionDialogRow(
+                        title = "纹理作用域",
+                        options = VivoFlashSpec.texScopeLabels,
+                        selectedIndex = texScope,
+                        enabled = !importing && !segmenting && !computingDepth,
+                        onSelect = { next -> texScope = next },
+                    )
+                }
                 CleanSheetSwitchRow(
                     title = "亮屏与倾斜自动播放",
                     checked = liquidAutoMotion,

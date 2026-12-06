@@ -26,7 +26,11 @@ import java.lang.reflect.Method
  */
 class HookEntry : XposedModule() {
 
+    @Volatile
+    private var isSystemServerProcess = false
+
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
+        isSystemServerProcess = param.isSystemServer()
         HookRuntime.installLogger(param.processName) { message -> log(Log.INFO, TAG, message) }
         HookRuntime.log(
             "模块加载：framework=${getFrameworkName()} ${getFrameworkVersion()}," +
@@ -73,11 +77,23 @@ class HookEntry : XposedModule() {
         }.start()
     }
 
+    override fun onSystemServerStarting(param: XposedModuleInterface.SystemServerStartingParam) {
+        isSystemServerProcess = true
+        com.frederic22.hyperextreme.hook.screenoff.PowerKeyScreenOffHook.install(this, param.classLoader)
+    }
+
     /**
      * app classloader 就绪、Application 还没创建。这里只挂 hook；
      * 真正的文件替换在第一次读配置时做（那时 Application 已经可用）。
      */
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
+        // system_server 进程由标准 onSystemServerStarting() 独立接管，onPackageReady() 一律早退，
+        // 绝不落入 bindPreferences() 或任何普通包逻辑；同时忽略其他进程加载 "android" 资源包。
+        if (isSystemServerProcess ||
+            param.packageName == com.frederic22.hyperextreme.hook.screenoff.PowerKeyBridgeProtocol.SYSTEM_SERVER_PACKAGE
+        ) {
+            return
+        }
         // **在这里读模块偏好**（不是 onModuleLoaded）—— HyperChanger 就是这么做的：
         // 那时框架已经完全就绪，`getRemotePreferences` 一定拿得到；而我们原先放在 onModuleLoaded，
         // 一旦那次拿到 null，SystemUI 里又没有可靠的 Context，整个「景深」功能就会**静默失效**。
@@ -230,6 +246,7 @@ class HookEntry : XposedModule() {
                         runCatching { com.frederic22.hyperextreme.hook.vivo.LiquidKeyguardBridge.onApplicationReady() }
                         runCatching { com.frederic22.hyperextreme.hook.vivo.LiquidHomeSleepGuard.onApplicationReady() }
                         runCatching { com.frederic22.hyperextreme.hook.vivo.VivoLiquidDepthOverlay.onApplicationReady() }
+                        runCatching { com.frederic22.hyperextreme.hook.screenoff.ScreenOffBridge.onApplicationReady() }
                         return r
                     }
                 },
@@ -255,6 +272,7 @@ class HookEntry : XposedModule() {
             com.frederic22.hyperextreme.hook.vivo.LiquidKeyguardBridge.install(this, loader)
             com.frederic22.hyperextreme.hook.vivo.LiquidHomeSleepGuard.install(this, loader)
             com.frederic22.hyperextreme.hook.vivo.VivoLiquidDepthOverlay.install(this, loader)
+            com.frederic22.hyperextreme.hook.screenoff.ScreenOffBridge.install(this, loader)
         }
         // ① 认 classloader：MC 的 ProbeReceiver 自己已被 R8 混淆，所以不看名字，
         //    只拿注册时那个实例的 classLoader 去加载 `com.os4.musiccover.Main`，成功即认到人。
@@ -338,6 +356,7 @@ class HookEntry : XposedModule() {
         Thread {
             var lastKey: String? = null
             var lastScope = Int.MIN_VALUE
+            var lastCrop = ""
             var ctxWarn = 0
             var tick = 0
             // 上次尝试启动的时刻（2026-11-14 自愈 + 3s 退避）
@@ -370,6 +389,9 @@ class HookEntry : XposedModule() {
                     val propScope = HookRuntime.systemProperty(
                         com.frederic22.hyperextreme.data.SpatialFlag.PROP_SCOPE,
                     )
+                    val propCrop = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.SpatialFlag.PROP_CROP,
+                    ).trim()
                     val scope = propScope.trim().toIntOrNull()
                         ?.takeIf { it in 0..2 } ?: MaskPrefs.SPATIAL_SCOPE_LOCK
                     // 属性没写时回退 prefs 两条通道（哪天框架通道修好了也不用改回来）
@@ -379,8 +401,8 @@ class HookEntry : XposedModule() {
                     else HookRuntime.remoteString(MaskPrefs.KEY_SPATIAL_KEY).orEmpty()
                     if (tick <= 3 || tick % 60 == 0) {
                         HookRuntime.log(
-                            "SPATIAL 轮询 tick=$tick prop=[$propActive/$propKey/$propScope] ⇒ " +
-                                "active=$active key=$key scope=$scope last=$lastKey/$lastScope",
+                            "SPATIAL 轮询 tick=$tick prop=[$propActive/$propKey/$propScope/$propCrop] ⇒ " +
+                                "active=$active key=$key scope=$scope last=$lastKey/$lastScope/$lastCrop",
                         )
                     }
                     // ⚠️ **MC 让路必须排在最前**（v1.22.100）：从前这一支写在
@@ -408,15 +430,28 @@ class HookEntry : XposedModule() {
                             HookRuntime.log("SPATIAL 渲染器已不在运行 → 重置记录，重新拉起")
                             lastKey = null
                             lastScope = Int.MIN_VALUE
+                            lastCrop = ""
                         }
-                        // scope 变了也要重建：挂载点（锁屏 / 桌面 leash）不一样
-                        if (key != lastKey || scope != lastScope) {
+                        // scope / crop 变了也要重建：挂载点或显示区域已更新
+                        if (key != lastKey || scope != lastScope || propCrop != lastCrop) {
                             val ctx = HookRuntime.appContext()
                             if (ctx != null) {
-                                HookRuntime.log("SPATIAL 开关=开 key=$key scope=$scope → 启动渲染器")
-                                SpatialRenderer.start(ctx, key, scope)
+                                val cropOnlyReload = lastKey != null &&
+                                    key == lastKey &&
+                                    scope == lastScope &&
+                                    SpatialRenderer.isRunning()
+                                HookRuntime.log(
+                                    "SPATIAL 开关=开 key=$key scope=$scope crop=$propCrop → " +
+                                        if (cropOnlyReload) "原地更新显示区域" else "启动渲染器",
+                                )
+                                if (cropOnlyReload) {
+                                    SpatialRenderer.updateCrop(propCrop)
+                                } else {
+                                    SpatialRenderer.start(ctx, key, scope)
+                                }
                                 lastKey = key
                                 lastScope = scope
+                                lastCrop = propCrop
                                 lastStartAt = System.currentTimeMillis()
                             } else if (ctxWarn++ % 30 == 0) {
                                 HookRuntime.log("SPATIAL 开关=开 key=$key，但拿不到 Context（第 ${ctxWarn} 次）")
@@ -427,6 +462,7 @@ class HookEntry : XposedModule() {
                             SpatialRenderer.stop()
                             lastKey = null
                             lastScope = Int.MIN_VALUE
+                            lastCrop = ""
                         }
                     }
                 } catch (t: Throwable) {
@@ -441,6 +477,7 @@ class HookEntry : XposedModule() {
         Thread {
             var lastKey: String? = null
             var lastScope = Int.MIN_VALUE
+            var lastVer = ""
             var tick = 0
             // 上次尝试启动的时刻（2026-11-14 自愈 + 3s 退避）
             var lastStartAt = 0L
@@ -471,6 +508,9 @@ class HookEntry : XposedModule() {
                     val scope = HookRuntime.systemProperty(
                         com.frederic22.hyperextreme.data.RasterFlag.PROP_SCOPE,
                     ).trim().toIntOrNull()?.takeIf { it in 0..2 } ?: MaskPrefs.SPATIAL_SCOPE_LOCK
+                    val ver = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.RasterFlag.PROP_VER,
+                    ).trim()
                     // ⚠️ 只盯这两项；`PROP_PAN_DEG` 不进实时通道（改角度会跳图，用户定维持下一次生效）。
                     val style = HookRuntime.systemProperty(
                         com.frederic22.hyperextreme.data.RasterFlag.PROP_TRANSITION,
@@ -492,8 +532,8 @@ class HookEntry : XposedModule() {
                     }
                     if (tick <= 3 || tick % 60 == 0) {
                         HookRuntime.log(
-                            "RASTER 轮询 tick=$tick active=$active key=$key scope=$scope " +
-                                "last=$lastKey/$lastScope",
+                            "RASTER 轮询 tick=$tick active=$active key=$key scope=$scope ver=$ver " +
+                                "last=$lastKey/$lastScope/$lastVer",
                         )
                     }
                     // ⚠️ **MC 让路必须排在最前**（v1.22.100，同上面空间那条）
@@ -518,14 +558,25 @@ class HookEntry : XposedModule() {
                                 HookRuntime.log("RASTER 渲染器已不在运行 → 重置记录，重新拉起")
                                 lastKey = null
                                 lastScope = Int.MIN_VALUE
+                                lastVer = ""
                             }
-                            if (key != lastKey || scope != lastScope) {
+                            if (key != lastKey || scope != lastScope || ver != lastVer) {
                                 val ctx = HookRuntime.appContext()
                                 if (ctx != null) {
-                                    HookRuntime.log("RASTER 开关=开 key=$key scope=$scope → 启动渲染器")
-                                    RasterRenderer.start(ctx, key, scope)
+                                    val sameKeyReload = lastKey != null && key == lastKey && scope == lastScope
+                                    HookRuntime.log(
+                                        "RASTER 开关=开 key=$key scope=$scope ver=$ver → " +
+                                            if (sameKeyReload) "内容热重建渲染器" else "启动渲染器",
+                                    )
+                                    // 同 key 内容热重载：保留旧可见层直到新首帧挂稳再替换，消除先停后启的闪屏空档。
+                                    if (sameKeyReload) {
+                                        RasterRenderer.reload(ctx, key, scope)
+                                    } else {
+                                        RasterRenderer.start(ctx, key, scope)
+                                    }
                                     lastKey = key
                                     lastScope = scope
+                                    lastVer = ver
                                     lastStartAt = System.currentTimeMillis()
                                 }
                             }
@@ -534,6 +585,7 @@ class HookEntry : XposedModule() {
                             RasterRenderer.stop()
                             lastKey = null
                             lastScope = Int.MIN_VALUE
+                            lastVer = ""
                         }
                     }
                 } catch (t: Throwable) {
@@ -554,6 +606,7 @@ class HookEntry : XposedModule() {
             var lastStyle = Int.MIN_VALUE
             // 图片版本（2026-11-09）：换图不改 id，只靠 key/style 判不出变化 ⇒ 新图进不了 GL
             var lastVer: String? = null
+            var lastDepth: Boolean? = null
             // MC 让路只淡锁屏份、不停渲染器（v1.22.105）；不置 lastKey=null，避免恢复时重建
             var musicYielded = false
             // 上次「尝试启动」的时刻（2026-11-14 自愈用）：`start()` 只是 post，真正执行与
@@ -612,6 +665,9 @@ class HookEntry : XposedModule() {
                     val ver = HookRuntime.systemProperty(
                         com.frederic22.hyperextreme.data.AliveFlag.PROP_VER,
                     ).trim()
+                    val depth = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.AliveFlag.PROP_DEPTH,
+                    ).trim() == "1"
                     val texStyle = HookRuntime.systemProperty(
                         com.frederic22.hyperextreme.data.AliveFlag.PROP_TEX_STYLE,
                     ).trim().toIntOrNull()?.coerceIn(
@@ -638,11 +694,12 @@ class HookEntry : XposedModule() {
                             aodOff = true
                             if (lastKey != null) {
                                 HookRuntime.log("ALIVE 息屏显示已关闭 → 停止渲染器")
-                                AliveRenderer.stop()
+                                stopAliveAndCleanupDeferred()
                                 lastKey = null
                                 lastScope = Int.MIN_VALUE
                                 lastStyle = Int.MIN_VALUE
                                 lastVer = null
+                                lastDepth = null
                                 lastTexStyle = Int.MIN_VALUE
                                 lastTexScope = Int.MIN_VALUE
                             }
@@ -681,23 +738,37 @@ class HookEntry : XposedModule() {
                                 lastScope = Int.MIN_VALUE
                                 lastStyle = Int.MIN_VALUE
                                 lastVer = null
+                                lastDepth = null
                                 lastTexStyle = Int.MIN_VALUE
                                 lastTexScope = Int.MIN_VALUE
                             }
                             if (key != lastKey || scope != lastScope || style != lastStyle ||
-                                ver != lastVer
+                                ver != lastVer || depth != lastDepth
                             ) {
                                 val ctx = HookRuntime.appContext()
                                 if (ctx != null) {
+                                    val sameStyleContentReload = lastKey != null &&
+                                        key == lastKey &&
+                                        scope == lastScope &&
+                                        style == lastStyle
                                     HookRuntime.log(
                                         "ALIVE 开关=开 key=$key scope=$scope style=$style ver=$ver " +
-                                            "tex=$texStyle/$texScope → 启动渲染器",
+                                            "depth=$depth tex=$texStyle/$texScope → " +
+                                            if (sameStyleContentReload) "内容热重建渲染器" else "启动渲染器",
                                     )
-                                    AliveRenderer.start(ctx, key, scope)
+                                    // 同 key+style 仅换图 / 景深变更：严守红线不改动 AliveRenderer / AliveOverlay / AliveGlCore，
+                                    // 在 AliveRenderer 同一 FIFO GL Handler 上先暂留旧 SurfaceControl 保持可见，
+                                    // 等新首帧绘制并挂载 leash 就绪后再一次性移除旧层，避免换图期间露底闪屏。
+                                    if (sameStyleContentReload) {
+                                        reloadAliveSeamless(ctx, key, scope)
+                                    } else {
+                                        startAliveAndCleanupDeferred(ctx, key, scope)
+                                    }
                                     lastKey = key
                                     lastScope = scope
                                     lastStyle = style
                                     lastVer = ver
+                                    lastDepth = depth
                                     lastTexStyle = texStyle
                                     lastTexScope = texScope
                                     lastStartAt = System.currentTimeMillis()
@@ -712,11 +783,12 @@ class HookEntry : XposedModule() {
                             }
                         } else if (lastKey != null) {
                             HookRuntime.log("ALIVE 开关=关 → 停止渲染器")
-                            AliveRenderer.stop()
+                            stopAliveAndCleanupDeferred()
                             lastKey = null
                             lastScope = Int.MIN_VALUE
                             lastStyle = Int.MIN_VALUE
                             lastVer = null
+                            lastDepth = null
                             lastTexStyle = Int.MIN_VALUE
                             lastTexScope = Int.MIN_VALUE
                         }
@@ -734,6 +806,8 @@ class HookEntry : XposedModule() {
             var lastGesture = true
             var lastGyro = true
             var lastAodBrightness = 0f
+            var lastStarCount = com.frederic22.hyperextreme.data.MaskPrefs.INFINITY_STAR_DEFAULT
+            var lastS8Enhanced = true
             var musicYielded = false
             var lastStartAt = 0L
             var aodOn = true
@@ -778,6 +852,15 @@ class HookEntry : XposedModule() {
                     val aodBrightness = HookRuntime.systemProperty(
                         com.frederic22.hyperextreme.data.InfinityFlag.PROP_AOD_BRIGHTNESS,
                     ).trim().toFloatOrNull()?.takeIf { it.isFinite() && it > 0.01f } ?: 0f
+                    val starCount = com.frederic22.hyperextreme.data.MaskPrefs.normalizeInfinityStarCount(
+                        HookRuntime.systemProperty(
+                            com.frederic22.hyperextreme.data.InfinityFlag.PROP_STAR_COUNT,
+                        ).trim().toIntOrNull()
+                            ?: com.frederic22.hyperextreme.data.MaskPrefs.INFINITY_STAR_DEFAULT,
+                    )
+                    val s8Enhanced = HookRuntime.systemProperty(
+                        com.frederic22.hyperextreme.data.InfinityFlag.PROP_S8_ENHANCED,
+                    ).trim() != "0"
 
                     if (!active || !com.frederic22.hyperextreme.data.InfinityStyleSpec.supports(variant)) {
                         if (lastVariant > 0 || com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.isRunning()) {
@@ -831,16 +914,18 @@ class HookEntry : XposedModule() {
                                 if (ctx != null) {
                                     HookRuntime.log(
                                         "INFINITY 开关=开 variant=$variant dark=$dark gesture=$gesture " +
-                                            "gyro=$gyro aodBright=${"%.2f".format(aodBrightness)} → 启动渲染器",
+                                            "gyro=$gyro aodBright=${"%.2f".format(aodBrightness)} stars=$starCount s8Enh=$s8Enhanced → 启动渲染器",
                                     )
                                     com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.start(
-                                        ctx, variant, dark, gesture, gyro, aodBrightness,
+                                        ctx, variant, dark, gesture, gyro, aodBrightness, starCount, s8Enhanced,
                                     )
                                     lastVariant = variant
                                     lastDark = dark
                                     lastGesture = gesture
                                     lastGyro = gyro
                                     lastAodBrightness = aodBrightness
+                                    lastStarCount = starCount
+                                    lastS8Enhanced = s8Enhanced
                                     lastStartAt = System.currentTimeMillis()
                                 }
                             }
@@ -852,14 +937,18 @@ class HookEntry : XposedModule() {
                             (dark != lastDark ||
                                 gesture != lastGesture ||
                                 gyro != lastGyro ||
+                                starCount != lastStarCount ||
+                                s8Enhanced != lastS8Enhanced ||
                                 kotlin.math.abs(aodBrightness - lastAodBrightness) > 0.005f)
                         ) {
                             lastDark = dark
                             lastGesture = gesture
                             lastGyro = gyro
                             lastAodBrightness = aodBrightness
+                            lastStarCount = starCount
+                            lastS8Enhanced = s8Enhanced
                             com.frederic22.hyperextreme.hook.infinity.InfinityRenderer.applyOptions(
-                                dark, gesture, gyro, aodBrightness,
+                                dark, gesture, gyro, aodBrightness, starCount, s8Enhanced,
                             )
                         }
                     }
@@ -2333,5 +2422,137 @@ const val BUILD_TAG = "2026-12-02.15-50 / 1.1 Beta2 (1102003)（**免 root 视�
 
         /** 抬到 1.0 = 允许 100% 被主体遮挡 ⇒ 评估器永远判"不遮挡"。 */
         const val UNLIMITED_DEPTH_IMAGE_THRESHOLD = 1.0
+
+        /** 仅在 AliveRenderer 同一 FIFO GL Handler 上读写：换图期间暂留的旧可见 SurfaceControl。 */
+        private val deferredAliveScs = ArrayList<android.view.SurfaceControl>(2)
+
+        private fun aliveGlHandler(): android.os.Handler? = runCatching {
+            val f = AliveRenderer::class.java.getDeclaredField("handler")
+            f.isAccessible = true
+            f.get(AliveRenderer) as? android.os.Handler
+        }.getOrNull()
+
+        private fun removeAliveSurfaceControls(scs: List<android.view.SurfaceControl>) {
+            if (scs.isEmpty()) return
+            runCatching {
+                val txClass = Class.forName(
+                    "android.view.SurfaceControl\$Transaction",
+                    false,
+                    HookEntry::class.java.classLoader,
+                )
+                val tx = txClass.getConstructor().newInstance()
+                val remove = txClass.getMethod("remove", android.view.SurfaceControl::class.java)
+                for (sc in scs) runCatching { remove.invoke(tx, sc) }
+                txClass.getMethod("apply").invoke(tx)
+            }
+        }
+
+        /**
+         * 校验 Alive 目标挂载侧是否已完成实际首帧交换（不触碰 AliveRenderer.kt 红线）：
+         * 除 `isRunning()` 外，反射核对活跃 `mounts` 及对应的 `swapLock` / `swapDesk` 计数 > 0，
+         * 避免新首帧 `eglSwapBuffers` 尚未成功时提前移除旧层导致黑闪。
+         */
+        private fun hasAliveFirstFrameSwapped(): Boolean {
+            if (!AliveRenderer.isRunning()) return false
+            return runCatching {
+                val cls = AliveRenderer::class.java
+                val mounts = cls.getDeclaredField("mounts").apply { isAccessible = true }
+                    .get(AliveRenderer) as? List<*> ?: return@runCatching false
+                if (mounts.isEmpty()) return@runCatching false
+                val swapLock = cls.getDeclaredField("swapLock").apply { isAccessible = true }
+                    .getInt(AliveRenderer)
+                val swapDesk = cls.getDeclaredField("swapDesk").apply { isAccessible = true }
+                    .getInt(AliveRenderer)
+                var hasLock = false
+                var hasDesk = false
+                for (m in mounts) {
+                    if (m == null) continue
+                    val locked = m.javaClass.getDeclaredField("locked").apply { isAccessible = true }
+                        .getBoolean(m)
+                    if (locked) hasLock = true else hasDesk = true
+                }
+                val lockReady = !hasLock || swapLock > 0
+                val deskReady = !hasDesk || swapDesk > 0
+                lockReady && deskReady && (swapLock + swapDesk) > 0
+            }.getOrDefault(false)
+        }
+
+        private fun cleanupDeferredAliveIfSwapped() {
+            if (hasAliveFirstFrameSwapped() && deferredAliveScs.isNotEmpty()) {
+                val toRemove = ArrayList(deferredAliveScs)
+                deferredAliveScs.clear()
+                removeAliveSurfaceControls(toRemove)
+            }
+        }
+
+        /**
+         * 零红线改动无缝重载 Alive：在 `he-alive-gl` 同一 FIFO Handler 上依次排入：
+         * 1. 暂留旧 `SurfaceControl` 并释放旧 client-side `Surface`/`EGLSurface`，清空 `mounts` 使 `stop()` 不撤旧层；
+         * 2. `AliveRenderer.stop()` 清理旧纹理/FBO/Overlay；
+         * 3. `AliveRenderer.start(ctx, key, scope)` 解码新图、绘制首帧并挂载新 leash；
+         * 4. 仅在目标挂载侧实际完成首帧交换（`hasAliveFirstFrameSwapped()`）后一次性移除暂留旧层，失败则继续保留旧画面。
+         */
+        private fun reloadAliveSeamless(ctx: Context, key: String, scope: Int) {
+            val h = aliveGlHandler()
+            if (h == null) {
+                AliveRenderer.stop()
+                AliveRenderer.start(ctx, key, scope)
+                return
+            }
+            h.post {
+                runCatching {
+                    val mountsField = AliveRenderer::class.java.getDeclaredField("mounts").apply {
+                        isAccessible = true
+                    }
+                    val displayField = AliveRenderer::class.java.getDeclaredField("display").apply {
+                        isAccessible = true
+                    }
+                    @Suppress("UNCHECKED_CAST")
+                    val mounts = mountsField.get(AliveRenderer) as? MutableList<Any> ?: return@post
+                    if (mounts.isEmpty()) return@post
+                    val display = displayField.get(AliveRenderer) as? android.opengl.EGLDisplay
+                    for (m in mounts) {
+                        val mc = m.javaClass
+                        val sc = mc.getDeclaredField("sc").apply { isAccessible = true }
+                            .get(m) as? android.view.SurfaceControl
+                        if (sc != null) deferredAliveScs.add(sc)
+                        val surf = mc.getDeclaredField("surface").apply { isAccessible = true }
+                            .get(m) as? android.view.Surface
+                        runCatching { surf?.release() }
+                        val eglField = mc.getDeclaredField("eglSurface").apply { isAccessible = true }
+                        val es = eglField.get(m) as? android.opengl.EGLSurface
+                        if (display != null && es != null) {
+                            runCatching { android.opengl.EGL14.eglDestroySurface(display, es) }
+                        }
+                        runCatching { eglField.set(m, null) }
+                    }
+                    mounts.clear()
+                }
+            }
+            AliveRenderer.stop()
+            AliveRenderer.start(ctx, key, scope)
+            h.post {
+                cleanupDeferredAliveIfSwapped()
+            }
+        }
+
+        private fun startAliveAndCleanupDeferred(ctx: Context, key: String, scope: Int) {
+            AliveRenderer.start(ctx, key, scope)
+            aliveGlHandler()?.post {
+                cleanupDeferredAliveIfSwapped()
+            }
+        }
+
+        private fun stopAliveAndCleanupDeferred() {
+            val h = aliveGlHandler()
+            AliveRenderer.stop()
+            h?.post {
+                if (deferredAliveScs.isNotEmpty()) {
+                    val toRemove = ArrayList(deferredAliveScs)
+                    deferredAliveScs.clear()
+                    removeAliveSurfaceControls(toRemove)
+                }
+            }
+        }
     }
 }

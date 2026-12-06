@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.frederic22.hyperextreme.data.AodGuard
 import com.frederic22.hyperextreme.data.AodState
 import com.frederic22.hyperextreme.data.InfinityControl
 import com.frederic22.hyperextreme.data.InfinityFlag
@@ -78,6 +79,8 @@ internal fun InfinityWallpaperDetail(state: MaskUiState) {
     var darkMode by remember { mutableStateOf(prefs.infinityDark) }
     var gestureEnabled by remember { mutableStateOf(prefs.infinityGesture) }
     var gyroEnabled by remember { mutableStateOf(prefs.infinityGyro) }
+    var starCount by remember { mutableIntStateOf(prefs.infinityStarCount) }
+    var s8Enhanced by remember { mutableStateOf(prefs.infinityS8Enhanced) }
     var aodBrightnessOn by remember { mutableStateOf(prefs.infinityAodBrightnessOn) }
     var aodBrightness by remember { mutableFloatStateOf(prefs.infinityAodBrightness) }
 
@@ -103,9 +106,8 @@ internal fun InfinityWallpaperDetail(state: MaskUiState) {
     // 三级详情浮页（常驻组合树以保留 Miuix 玻璃退出动画）
     var sheetOpen by remember { mutableStateOf(false) }
     var viewingFamily by remember { mutableStateOf<InfinityStyleSpec.Family?>(null) }
+    var sheetCommitToken by remember { mutableIntStateOf(0) }
 
-    var showConflict by remember { mutableStateOf(false) }
-    var conflictOther by remember { mutableStateOf<RunningWallpaper?>(null) }
     var showAodWarn by remember { mutableStateOf(false) }
 
     // 外部关闭回灌（AOD 关闭 / 壁纸进程重启 / 换壁纸指纹变化自动关闭）
@@ -149,6 +151,8 @@ internal fun InfinityWallpaperDetail(state: MaskUiState) {
                 gesture = gestureEnabled,
                 gyro = gyroEnabled,
                 aodBrightness = effectiveAodBright(),
+                starCount = starCount,
+                s8Enhanced = s8Enhanced,
             )
         }
     }
@@ -159,20 +163,43 @@ internal fun InfinityWallpaperDetail(state: MaskUiState) {
         selectedByFamily = selectedByFamily + (entry.family to entry.variant)
     }
 
-    fun applyNow(entry: InfinityStyleSpec.Entry) {
+    fun applyNow(
+        entry: InfinityStyleSpec.Entry,
+        nextDark: Boolean = darkMode,
+        nextGesture: Boolean = gestureEnabled,
+        nextGyro: Boolean = gyroEnabled,
+        nextStarCount: Int = starCount,
+        nextS8Enhanced: Boolean = s8Enhanced,
+    ) {
         haptic()
+        // 非兼容模式下自动关闭熄屏特效并同步 SystemUI；开启「兼容动态壁纸」时保留共存并刷新电源键门控属性
+        com.frederic22.hyperextreme.screenoff.ScreenOffPrefs.disableIfEnabledUnlessCompat(ctx)
+        val normStars = MaskPrefs.normalizeInfinityStarCount(nextStarCount)
+        darkMode = nextDark
+        gestureEnabled = nextGesture
+        gyroEnabled = nextGyro
+        starCount = normStars
+        s8Enhanced = nextS8Enhanced
+        prefs.setInfinityDark(nextDark)
+        prefs.setInfinityGesture(nextGesture)
+        prefs.setInfinityGyro(nextGyro)
+        prefs.setInfinityStarCount(normStars)
+        prefs.setInfinityS8Enhanced(nextS8Enhanced)
         selectVariant(entry.variant)
         prefs.setInfinityActiveVariant(entry.variant)
         activeVariant = entry.variant
         InfinityFlag.push(
             active = true,
             variant = entry.variant,
-            dark = darkMode,
-            gesture = gestureEnabled,
-            gyro = gyroEnabled,
+            dark = nextDark,
+            gesture = nextGesture,
+            gyro = nextGyro,
             aodBrightness = effectiveAodBright(),
+            starCount = normStars,
+            s8Enhanced = nextS8Enhanced,
         )
-        InfinityControl.syncLauncherScroll(ctx, enable = gestureEnabled)
+        InfinityControl.syncLauncherScroll(ctx, enable = nextGesture)
+        sheetCommitToken++
         val app = ctx.applicationContext ?: ctx
         Thread {
             runCatching {
@@ -183,19 +210,29 @@ internal fun InfinityWallpaperDetail(state: MaskUiState) {
         Toast.makeText(ctx, "${entry.title} 已生效", Toast.LENGTH_LONG).show()
     }
 
-    fun apply(entry: InfinityStyleSpec.Entry) {
+    fun apply(
+        entry: InfinityStyleSpec.Entry,
+        nextDark: Boolean = darkMode,
+        nextGesture: Boolean = gestureEnabled,
+        nextGyro: Boolean = gyroEnabled,
+        nextStarCount: Int = starCount,
+        nextS8Enhanced: Boolean = s8Enhanced,
+    ) {
         if (!state.requireActivated()) return
-        if (!AodState.enabled(ctx)) {
-            showAodWarn = true
-            return
+        scope.launch {
+            val aod = withContext(Dispatchers.IO) { AodGuard.ensureAodEnabled(ctx) }
+            if (!aod.enabled) {
+                showAodWarn = true
+                return@launch
+            }
+            if (aod.autoRestored) {
+                Toast.makeText(ctx, "已自动恢复息屏显示（AOD）", Toast.LENGTH_SHORT).show()
+            }
+            if (!WallpaperConflict.disableAllOthers(ctx, state, WallpaperChain.INFINITY)) return@launch
+            WallpaperProc.applyWhenReady(ctx) {
+                applyNow(entry, nextDark, nextGesture, nextGyro, nextStarCount, nextS8Enhanced)
+            }
         }
-        val other = WallpaperConflict.running(ctx, state, WallpaperChain.INFINITY)
-        if (other != null) {
-            conflictOther = other
-            showConflict = true
-            return
-        }
-        WallpaperProc.applyWhenReady(ctx) { applyNow(entry) }
     }
 
     fun clearActive() {
@@ -354,57 +391,62 @@ internal fun InfinityWallpaperDetail(state: MaskUiState) {
         show = sheetOpen,
         family = detailFamily,
         entry = detailEntry,
-        coverFile = detailEntry?.let { covers[it.variant] },
-        isActive = detailEntry != null && detailEntry.variant == activeVariant,
+        covers = covers,
+        activeVariant = activeVariant,
         darkMode = darkMode,
         gestureEnabled = gestureEnabled,
         gyroEnabled = gyroEnabled,
-        onSelectVariant = { variant ->
-            selectVariant(variant)
-        },
-        onDarkChange = { on ->
-            darkMode = on
-            prefs.setInfinityDark(on)
-            pushLiveOptions()
-        },
-        onGestureChange = { on ->
-            gestureEnabled = on
-            prefs.setInfinityGesture(on)
-            pushLiveOptions()
-            if (activeVariant > 0) {
-                InfinityControl.syncLauncherScroll(ctx, enable = on)
-            }
-        },
-        onGyroChange = { on ->
-            gyroEnabled = on
-            prefs.setInfinityGyro(on)
-            pushLiveOptions()
-        },
-        onToggleApply = {
-            val target = detailEntry ?: return@InfinityDetailSheet
-            if (target.variant == activeVariant) {
-                clearActive()
+        starCount = starCount,
+        s8Enhanced = s8Enhanced,
+        commitToken = sheetCommitToken,
+        onApplyDraft = { target, nextDark, nextGesture, nextGyro, nextStars, nextEnh ->
+            if (target.variant == activeVariant && activeVariant > 0) {
+                haptic()
+                scope.launch {
+                    val aod = withContext(Dispatchers.IO) { AodGuard.ensureAodEnabled(ctx) }
+                    if (!aod.enabled) {
+                        showAodWarn = true
+                        return@launch
+                    }
+                    if (aod.autoRestored) {
+                        Toast.makeText(ctx, "已自动恢复息屏显示（AOD）", Toast.LENGTH_SHORT).show()
+                    }
+                    com.frederic22.hyperextreme.screenoff.ScreenOffPrefs.disableIfEnabledUnlessCompat(ctx)
+                    val normStars = MaskPrefs.normalizeInfinityStarCount(nextStars)
+                    val gestureChanged = nextGesture != gestureEnabled
+                    darkMode = nextDark
+                    gestureEnabled = nextGesture
+                    gyroEnabled = nextGyro
+                    starCount = normStars
+                    s8Enhanced = nextEnh
+                    prefs.setInfinityDark(nextDark)
+                    prefs.setInfinityGesture(nextGesture)
+                    prefs.setInfinityGyro(nextGyro)
+                    prefs.setInfinityStarCount(normStars)
+                    prefs.setInfinityS8Enhanced(nextEnh)
+                    InfinityFlag.pushOptionsIfActive(
+                        ctx = ctx,
+                        expectedVariant = activeVariant,
+                        dark = nextDark,
+                        gesture = nextGesture,
+                        gyro = nextGyro,
+                        aodBrightness = effectiveAodBright(),
+                        starCount = normStars,
+                        s8Enhanced = nextEnh,
+                    )
+                    if (gestureChanged) {
+                        InfinityControl.syncLauncherScroll(ctx, enable = nextGesture)
+                    }
+                    sheetCommitToken++
+                    Toast.makeText(ctx, "参数已更新并生效", Toast.LENGTH_SHORT).show()
+                }
             } else {
-                apply(target)
+                apply(target, nextDark, nextGesture, nextGyro, nextStars, nextEnh)
             }
         },
+        onCancelApply = { clearActive() },
         onDismiss = {
             sheetOpen = false
-        },
-    )
-
-    FeatureConflictDialog(
-        show = showConflict,
-        summary = conflictOther?.let { WallpaperConflict.summary(it, WallpaperChain.INFINITY) } ?: "",
-        onDismissRequest = {
-            showConflict = false
-            conflictOther = null
-        },
-        onConfirmClose = {
-            val other = conflictOther
-            showConflict = false
-            conflictOther = null
-            if (other != null) scope.launch { WallpaperConflict.disable(ctx, state, other) }
         },
     )
 

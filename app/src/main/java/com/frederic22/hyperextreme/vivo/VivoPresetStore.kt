@@ -74,6 +74,10 @@ object VivoPresetStore {
     const val EXTRA_PROCESS_GEN = "process_gen"
     const val EXTRA_SNAPSHOT_SEQ = "snapshot_seq"
 
+    /** 独立模块「熄屏特效」配置同步广播（复用签名权限 `PERM_VIVO_BRIDGE`）。 */
+    const val ACTION_SCREENOFF_CONFIG = BuildConfig.APPLICATION_ID + ".ACTION_SCREENOFF_CONFIG"
+    const val EXTRA_SCREENOFF_CFG = "screenoff_cfg"
+
     const val DRAFT_PREFIX = "draft/"
 
     private const val TAG = "VivoPresetStore"
@@ -205,6 +209,9 @@ object VivoPresetStore {
             cropY = preset.cropY.coerceIn(0f, 1f),
             cropZoom = preset.cropZoom.coerceIn(1f, 8f),
             sensitivity = preset.sensitivity.coerceIn(VivoFlashSpec.SENSITIVITY_MIN, VivoFlashSpec.SENSITIVITY_MAX),
+            applyScope = VivoFlashSpec.normalizeApplyScope(preset.applyScope),
+            texStyle = VivoFlashSpec.normalizeTexStyle(preset.texStyle),
+            texScope = VivoFlashSpec.normalizeTexScope(preset.texScope),
             updatedAt = System.currentTimeMillis(),
         )
         val json = JSONObject()
@@ -221,6 +228,9 @@ object VivoPresetStore {
             .put("sensitivity", updated.sensitivity)
             .put("wallpaperZoom", updated.wallpaperZoom)
             .put("aodAnimation", updated.aodAnimation)
+            .put("applyScope", updated.applyScope)
+            .put("texStyle", updated.texStyle)
+            .put("texScope", updated.texScope)
             .put("createdAt", updated.createdAt)
             .put("updatedAt", updated.updatedAt)
         writeAtomicText(File(dir, META_NAME), json.toString())
@@ -364,6 +374,9 @@ object VivoPresetStore {
             cropY = preset.cropY.coerceIn(0f, 1f),
             cropZoom = preset.cropZoom.coerceIn(1f, 8f),
             sensitivity = preset.sensitivity.coerceIn(VivoFlashSpec.SENSITIVITY_MIN, VivoFlashSpec.SENSITIVITY_MAX),
+            applyScope = VivoFlashSpec.normalizeApplyScope(preset.applyScope),
+            texStyle = VivoFlashSpec.normalizeTexStyle(preset.texStyle),
+            texScope = VivoFlashSpec.normalizeTexScope(preset.texScope),
             updatedAt = System.currentTimeMillis(),
         )
         val json = JSONObject()
@@ -383,6 +396,9 @@ object VivoPresetStore {
             .put("liquidAutoMotion", updated.liquidAutoMotion)
             .put("wallpaperZoom", updated.wallpaperZoom)
             .put("aodAnimation", updated.aodAnimation)
+            .put("applyScope", updated.applyScope)
+            .put("texStyle", updated.texStyle)
+            .put("texScope", updated.texScope)
             .put("createdAt", updated.createdAt)
             .put("updatedAt", updated.updatedAt)
         writeAtomicText(File(dir, META_NAME), json.toString())
@@ -717,6 +733,9 @@ object VivoPresetStore {
                     .put("wallpaperZoom", preset.wallpaperZoom)
                     .put("aodAnimation", preset.aodAnimation)
                     .put("aodBrightness", safeBright.toDouble())
+                    .put("applyScope", VivoFlashSpec.normalizeApplyScope(preset.applyScope))
+                    .put("texStyle", VivoFlashSpec.normalizeTexStyle(preset.texStyle))
+                    .put("texScope", VivoFlashSpec.normalizeTexScope(preset.texScope))
                     .put("stamp", now)
                     .put("targetGen", gen)
                 writeAtomicText(targetFile(app), json.toString())
@@ -763,6 +782,9 @@ object VivoPresetStore {
                     .put("wallpaperZoom", preset.wallpaperZoom)
                     .put("aodAnimation", preset.aodAnimation)
                     .put("aodBrightness", safeBright.toDouble())
+                    .put("applyScope", VivoFlashSpec.normalizeApplyScope(preset.applyScope))
+                    .put("texStyle", VivoFlashSpec.normalizeTexStyle(preset.texStyle))
+                    .put("texScope", VivoFlashSpec.normalizeTexScope(preset.texScope))
                     .put("stamp", now)
                     .put("targetGen", gen)
                 writeAtomicText(targetFile(app), json.toString())
@@ -809,6 +831,9 @@ object VivoPresetStore {
                     .put("wallpaperZoom", recheck.wallpaperZoom)
                     .put("aodAnimation", recheck.aodAnimation)
                     .put("aodBrightness", safeBright.toDouble())
+                    .put("applyScope", recheck.applyScope)
+                    .put("texStyle", recheck.texStyle)
+                    .put("texScope", recheck.texScope)
                     .put("stamp", now)
                     .put("targetGen", nextGen)
                 writeAtomicText(targetFile(app), json.toString())
@@ -893,6 +918,9 @@ object VivoPresetStore {
             wallpaperZoom = j.optBoolean("wallpaperZoom", true),
             aodAnimation = j.optBoolean("aodAnimation", true),
             aodBrightness = j.optDouble("aodBrightness", 0.0).toFloat().coerceIn(0f, 5f),
+            applyScope = VivoFlashSpec.normalizeApplyScope(j.optInt("applyScope", VivoFlashSpec.APPLY_SCOPE_BOTH)),
+            texStyle = VivoFlashSpec.normalizeTexStyle(j.optInt("texStyle", VivoFlashSpec.TEX_STYLE_NONE)),
+            texScope = VivoFlashSpec.normalizeTexScope(j.optInt("texScope", VivoFlashSpec.TEX_SCOPE_DESKTOP)),
             stamp = j.optLong("stamp", f.lastModified()),
             targetGen = j.optLong("targetGen", f.lastModified()),
         )
@@ -932,16 +960,35 @@ object VivoPresetStore {
 
     // ───────────────────────────── 受签名权限保护的跨进程控制广播 ─────────────────────────────
 
-    /** 发送受签名权限保护的跨进程桥接广播，在 API 34+ 显式共享发送方身份以配合接收端 `sentFromPackage/sentFromUid` 校验。 */
+    /**
+     * 按目标包解析 `sendBroadcast(..., receiverPermission)` 的接收方权限：
+     * - 发往 `com.android.systemui`：`receiverPermission` 必须为 `null`！
+     *   在 Android 14–17 部分机型（如 HyperOS 4 独立 UID `10231`）上，SystemUI 不跑在 `UID 1000`
+     *   且不持有模块自定义签名权限 `PERM_VIVO_BRIDGE`，传 `PERM_VIVO_BRIDGE` 会被 AMS 静默丢弃；
+     *   安全性由 `intent.setPackage("com.android.systemui")` + SystemUI 侧 `registerReceiver(..., PERM_VIVO_BRIDGE, ...)`
+     *   + API 34+ `BroadcastOptions.setShareIdentityEnabled(true)` & `sentFromPackage` 校验共同保障。
+     * - 发往模块自身包（App → `:vivo_wallpaper` 或 SystemUI → 模块 App）：保留 `PERM_VIVO_BRIDGE`。
+     */
+    internal fun resolveBridgeReceiverPermission(
+        targetPackage: String?,
+        modulePackage: String = BuildConfig.APPLICATION_ID,
+    ): String? = when (targetPackage) {
+        "com.android.systemui" -> null
+        modulePackage -> PERM_VIVO_BRIDGE
+        else -> PERM_VIVO_BRIDGE
+    }
+
+    /** 发送跨进程桥接广播，在 API 34+ 显式共享发送方身份以配合接收端 `sentFromPackage/sentFromUid` 校验。 */
     fun sendBridgeBroadcast(ctx: Context, intent: Intent) {
         val app = ctx.applicationContext ?: ctx
+        val receiverPermission = resolveBridgeReceiverPermission(intent.`package`, BuildConfig.APPLICATION_ID)
         if (Build.VERSION.SDK_INT >= 34) {
             val opts = BroadcastOptions.makeBasic()
                 .setShareIdentityEnabled(true)
                 .toBundle()
-            app.sendBroadcast(intent, PERM_VIVO_BRIDGE, opts)
+            app.sendBroadcast(intent, receiverPermission, opts)
         } else {
-            app.sendBroadcast(intent, PERM_VIVO_BRIDGE)
+            app.sendBroadcast(intent, receiverPermission)
         }
     }
 
@@ -1099,6 +1146,9 @@ object VivoPresetStore {
                 .coerceIn(VivoFlashSpec.SENSITIVITY_MIN, VivoFlashSpec.SENSITIVITY_MAX),
             wallpaperZoom = j.optBoolean("wallpaperZoom", true),
             aodAnimation = j.optBoolean("aodAnimation", true),
+            applyScope = VivoFlashSpec.normalizeApplyScope(j.optInt("applyScope", VivoFlashSpec.APPLY_SCOPE_BOTH)),
+            texStyle = VivoFlashSpec.normalizeTexStyle(j.optInt("texStyle", VivoFlashSpec.TEX_STYLE_NONE)),
+            texScope = VivoFlashSpec.normalizeTexScope(j.optInt("texScope", VivoFlashSpec.TEX_SCOPE_DESKTOP)),
             createdAt = j.optLong("createdAt", meta.lastModified()),
             updatedAt = j.optLong("updatedAt", meta.lastModified()),
         )
@@ -1136,6 +1186,9 @@ object VivoPresetStore {
             liquidAutoMotion = j.optBoolean("liquidAutoMotion", false),
             wallpaperZoom = j.optBoolean("wallpaperZoom", true),
             aodAnimation = j.optBoolean("aodAnimation", true),
+            applyScope = VivoFlashSpec.normalizeApplyScope(j.optInt("applyScope", VivoFlashSpec.APPLY_SCOPE_BOTH)),
+            texStyle = VivoFlashSpec.normalizeTexStyle(j.optInt("texStyle", VivoFlashSpec.TEX_STYLE_NONE)),
+            texScope = VivoFlashSpec.normalizeTexScope(j.optInt("texScope", VivoFlashSpec.TEX_SCOPE_DESKTOP)),
             createdAt = j.optLong("createdAt", meta.lastModified()),
             updatedAt = j.optLong("updatedAt", meta.lastModified()),
         )

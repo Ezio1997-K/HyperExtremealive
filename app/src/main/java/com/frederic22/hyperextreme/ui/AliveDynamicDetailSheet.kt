@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -62,35 +63,68 @@ internal fun AliveDynamicDetailSheet(
     show: Boolean,
     family: AliveDynamicStyleSpec.Family?,
     entry: AliveDynamicStyleSpec.Entry?,
-    coverFile: File?,
-    isActive: Boolean,
+    covers: Map<Int, File?>,
+    activeVariant: Int,
     darkMode: Boolean,
     keepLock: Boolean,
     continuous: Boolean,
-    onSelectVariant: (Int) -> Unit,
-    onDarkChange: (Boolean) -> Unit,
-    onKeepLockChange: (Boolean) -> Unit,
-    onContinuousChange: (Boolean) -> Unit,
-    onToggleApply: () -> Unit,
+    commitToken: Int,
+    onApplyDraft: (
+        entry: AliveDynamicStyleSpec.Entry,
+        dark: Boolean,
+        keepLock: Boolean,
+        continuous: Boolean,
+    ) -> Unit,
+    onCancelApply: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val ctx = LocalContext.current
     val haptic = rememberClickHaptic()
     val screen = rememberScreenSizePx()
     val slotsScroll = rememberScrollState()
-    val fallbackBmp = rememberCover(coverFile, null)
 
-    val effectiveKeepLock = if (entry?.supportsKeepLock == true) keepLock else false
-    var triState by remember { mutableStateOf<TriStateBitmaps?>(null) }
-    LaunchedEffect(show, entry?.variant, darkMode, effectiveKeepLock) {
+    // 打开三级页时记录初始快照；所有改参先落本地草稿，仅点「应用」才提交生效，点 ✕ 丢弃未提交草稿
+    var initDark by remember { mutableStateOf(darkMode) }
+    var initKeepLock by remember { mutableStateOf(keepLock) }
+    var initContinuous by remember { mutableStateOf(continuous) }
+
+    var draftVariant by remember { mutableIntStateOf(entry?.variant ?: family?.defaultVariant ?: 0) }
+    var draftDark by remember { mutableStateOf(darkMode) }
+    var draftKeepLock by remember { mutableStateOf(keepLock) }
+    var draftContinuous by remember { mutableStateOf(continuous) }
+
+    LaunchedEffect(show, family) {
         if (!show) return@LaunchedEffect
-        val v = entry?.variant ?: return@LaunchedEffect
-        TriStatePreviewRenderer.cachedAliveDynamic(v, darkMode, effectiveKeepLock)?.let {
+        initDark = darkMode
+        initKeepLock = keepLock
+        initContinuous = continuous
+        draftVariant = entry?.variant ?: family?.defaultVariant ?: 0
+        draftDark = darkMode
+        draftKeepLock = keepLock
+        draftContinuous = continuous
+    }
+
+    LaunchedEffect(commitToken) {
+        if (commitToken > 0 && show) {
+            initDark = darkMode
+            initKeepLock = keepLock
+            initContinuous = continuous
+        }
+    }
+
+    val draftEntry = AliveDynamicStyleSpec.entryOf(draftVariant) ?: entry
+    val fallbackBmp = rememberCover(draftEntry?.let { covers[it.variant] }, null)
+    val effectiveKeepLock = if (draftEntry?.supportsKeepLock == true) draftKeepLock else false
+    var triState by remember { mutableStateOf<TriStateBitmaps?>(null) }
+    LaunchedEffect(show, draftEntry?.variant, draftDark, effectiveKeepLock) {
+        if (!show) return@LaunchedEffect
+        val v = draftEntry?.variant ?: return@LaunchedEffect
+        TriStatePreviewRenderer.cachedAliveDynamic(v, draftDark, effectiveKeepLock)?.let {
             triState = it
             return@LaunchedEffect
         }
         triState = withContext(Dispatchers.IO) {
-            TriStatePreviewRenderer.renderAliveDynamic(ctx, v, darkMode, effectiveKeepLock)
+            TriStatePreviewRenderer.renderAliveDynamic(ctx, v, draftDark, effectiveKeepLock)
         }
     }
 
@@ -98,7 +132,7 @@ internal fun AliveDynamicDetailSheet(
         onDismissRequest = onDismiss,
         show = show,
         backdrop = LocalPageBackdrop.current,
-        title = entry?.title ?: family?.title ?: "Alive动态壁纸",
+        title = draftEntry?.title ?: family?.title ?: "Alive动态壁纸",
         insideMargin = DpSize(24.dp, 0.dp),
         startAction = {
             IconButton(onClick = { haptic(); onDismiss() }) {
@@ -124,7 +158,7 @@ internal fun AliveDynamicDetailSheet(
             )
 
             // ── 系列内款式色标胶囊列表 ──
-            if (family != null && entry != null) {
+            if (family != null && draftEntry != null) {
                 val options = AliveDynamicStyleSpec.entriesOf(family)
                 Spacer(Modifier.height(12.dp))
                 Row(
@@ -135,7 +169,7 @@ internal fun AliveDynamicDetailSheet(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     for (option in options) {
-                        val selected = option.variant == entry.variant
+                        val selected = option.variant == draftEntry.variant
                         val pillBg by animateColorAsState(
                             targetValue = if (selected) {
                                 MiuixTheme.colorScheme.primary
@@ -159,7 +193,7 @@ internal fun AliveDynamicDetailSheet(
                                 .clickable {
                                     if (!selected) {
                                         haptic()
-                                        onSelectVariant(option.variant)
+                                        draftVariant = option.variant
                                     }
                                 }
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -192,29 +226,29 @@ internal fun AliveDynamicDetailSheet(
             ) {
                 CleanSheetSwitchRow(
                     title = "深色外观",
-                    checked = darkMode,
+                    checked = draftDark,
                     onCheckedChange = {
                         haptic()
-                        onDarkChange(it)
+                        draftDark = it
                     },
                 )
-                if (entry?.supportsKeepLock == true) {
+                if (draftEntry?.supportsKeepLock == true) {
                     CleanSheetSwitchRow(
                         title = "桌面保持锁屏构图",
-                        checked = keepLock,
+                        checked = draftKeepLock,
                         onCheckedChange = {
                             haptic()
-                            onKeepLockChange(it)
+                            draftKeepLock = it
                         },
                     )
                 }
-                if (entry?.supportsContinuous == true) {
+                if (draftEntry?.supportsContinuous == true) {
                     CleanSheetSwitchRow(
                         title = "持续流动",
-                        checked = continuous,
+                        checked = draftContinuous,
                         onCheckedChange = {
                             haptic()
-                            onContinuousChange(it)
+                            draftContinuous = it
                         },
                     )
                 }
@@ -222,13 +256,18 @@ internal fun AliveDynamicDetailSheet(
 
             Spacer(Modifier.height(14.dp))
 
-            val label = if (isActive) "取消应用" else "应用"
+            val isCurrentApplied = activeVariant > 0 && draftEntry != null && draftEntry.variant == activeVariant
+            val isDirty = draftDark != initDark ||
+                (draftEntry?.supportsKeepLock == true && draftKeepLock != initKeepLock) ||
+                (draftEntry?.supportsContinuous == true && draftContinuous != initContinuous)
+            val showCancel = isCurrentApplied && !isDirty
+            val label = if (showCancel) "取消应用" else "应用"
             val bg by animateColorAsState(
-                targetValue = if (isActive) glassSurface else MiuixTheme.colorScheme.primary,
+                targetValue = if (showCancel) glassSurface else MiuixTheme.colorScheme.primary,
                 animationSpec = tween(BUTTON_FADE_MS),
             )
             val fg by animateColorAsState(
-                targetValue = if (isActive) {
+                targetValue = if (showCancel) {
                     MiuixTheme.colorScheme.primary
                 } else {
                     MiuixTheme.colorScheme.onPrimary
@@ -236,7 +275,13 @@ internal fun AliveDynamicDetailSheet(
                 animationSpec = tween(BUTTON_FADE_MS),
             )
             Button(
-                onClick = { onToggleApply() },
+                onClick = {
+                    if (showCancel) {
+                        onCancelApply()
+                    } else if (draftEntry != null) {
+                        onApplyDraft(draftEntry, draftDark, draftKeepLock, draftContinuous)
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColorsPrimary(
                     color = bg,

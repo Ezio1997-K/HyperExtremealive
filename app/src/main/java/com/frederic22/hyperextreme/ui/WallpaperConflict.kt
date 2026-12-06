@@ -89,6 +89,21 @@ internal object WallpaperConflict {
         detect(ctx, state.parallaxActive)
 
     /**
+     * 三态服务冲突阻断判据（独立抽离便于单测）：
+     * - `RUNNING` → 阻断；
+     * - `STOPPED` → 明确放行；
+     * - `UNKNOWN` → 若该服务仍存在 target 则保留阻断，绝不折成 `false` 绕过旧链。
+     */
+    internal fun isServiceBlocking(
+        state: SpatialServiceMode.RunningState,
+        hasTarget: Boolean,
+    ): Boolean = when (state) {
+        SpatialServiceMode.RunningState.RUNNING -> true
+        SpatialServiceMode.RunningState.STOPPED -> false
+        SpatialServiceMode.RunningState.UNKNOWN -> hasTarget
+    }
+
+    /**
      * 同上，但视差状态由调用方给（2026-11-25）。
      *
      * 存在的理由：`HomeCover` 在 **IO 线程**解析封面，那边不能读 Compose 的 [MaskUiState]
@@ -104,7 +119,11 @@ internal object WallpaperConflict {
         if (prefs.spatialActive) {
             out.add(RunningWallpaper(WallpaperChain.SPATIAL, WallpaperMode.HOOK))
         }
-        if (SpatialServiceMode.isRunning(ctx, SpatialWallpaperService::class.java)) {
+        if (isServiceBlocking(
+                SpatialServiceMode.queryRunningState(ctx, SpatialWallpaperService::class.java),
+                hasTarget = SpatialServiceTarget.readKey(ctx) != null,
+            )
+        ) {
             out.add(RunningWallpaper(WallpaperChain.SPATIAL, WallpaperMode.SERVICE))
         }
         if (prefs.rasterMountMode == MaskPrefs.RASTER_MOUNT_LSPOSED &&
@@ -112,7 +131,11 @@ internal object WallpaperConflict {
         ) {
             out.add(RunningWallpaper(WallpaperChain.RASTER, WallpaperMode.HOOK))
         }
-        if (SpatialServiceMode.isRunning(ctx, RasterWallpaperService::class.java)) {
+        if (isServiceBlocking(
+                SpatialServiceMode.queryRunningState(ctx, RasterWallpaperService::class.java),
+                hasTarget = RasterServiceTarget.readKey(ctx) != null,
+            )
+        ) {
             out.add(RunningWallpaper(WallpaperChain.RASTER, WallpaperMode.SERVICE))
         }
         // Alive 只有 HOOK 一条链（要 AOD 动画，系统壁纸服务那条路做不了）。
@@ -128,7 +151,11 @@ internal object WallpaperConflict {
             out.add(RunningWallpaper(WallpaperChain.INFINITY, WallpaperMode.HOOK))
         }
         // 闪卡 / 液态壁纸共用独立 `:vivo_wallpaper` 系统壁纸服务，按 target family 互斥区分。
-        if (SpatialServiceMode.isRunning(ctx, VivoWallpaperService::class.java)) {
+        if (isServiceBlocking(
+                SpatialServiceMode.queryRunningState(ctx, VivoWallpaperService::class.java),
+                hasTarget = VivoPresetStore.readServiceTarget(ctx) != null,
+            )
+        ) {
             if (VivoPresetStore.isLiquidTarget(ctx)) {
                 out.add(RunningWallpaper(WallpaperChain.VIVO_LIQUID, WallpaperMode.SERVICE))
             } else {
@@ -181,36 +208,102 @@ internal object WallpaperConflict {
     private var lastKnownValid = false
 
     /**
+     * 一键自动切换前：静默关闭除 [self] 之外所有正在运行的壁纸链，同步清理标志、偏好与服务状态。
+     *
+     * 特例：`VIVO_FLASH` ↔ `VIVO_LIQUID` 共用同一 `:vivo_wallpaper` 服务，直接交由新目标热切换，
+     * 不必先 `WallpaperManager.clear()` 杀死正在运行的服务，确保零跳转无缝切换。
+     *
+     * @return `true` 表示所有冲突壁纸均已安全停用（或本来无冲突），可继续启动新壁纸；
+     *         `false` 表示存在旧服务停用失败，已保留原状态并提示用户，调用方必须中止本次切换。
+     */
+    suspend fun disableAllOthers(
+        ctx: Context,
+        state: MaskUiState,
+        self: WallpaperChain,
+    ): Boolean {
+        val others = detect(ctx, state).filter { it.chain != self }
+        if (others.isEmpty()) return true
+        for (other in others) {
+            val sharedVivoService =
+                (self == WallpaperChain.VIVO_FLASH && other.chain == WallpaperChain.VIVO_LIQUID) ||
+                    (self == WallpaperChain.VIVO_LIQUID && other.chain == WallpaperChain.VIVO_FLASH)
+            if (sharedVivoService) continue
+            val ok = disable(ctx, state, other, silent = true)
+            if (!ok) {
+                invalidateCache()
+                withContext(Dispatchers.Main.immediate) {
+                    AppToast.show(ctx, "停用${other.label}失败，已中止切换", long = true)
+                }
+                return false
+            }
+        }
+        invalidateCache()
+        return true
+    }
+
+    /** 使主页状态卡缓存失效，确保切换壁纸后立即读取最新运行态。 */
+    fun invalidateCache() {
+        lastKnownValid = false
+    }
+
+    /**
      * 关闭指定那条链（幂等）。
      *
-     * **suspend**：服务模式走 `WallpaperManager.clear()`，同步 binder 要几百毫秒，
-     * 必须放 IO 线程（空间页 2026-10-31 踩过"点一下卡一下"）。
+     * **suspend**：服务模式走按组件归属精准清除的 `WallpaperManager.clear(flags)`，
+     * 视差模式等待 ACK 与必要的壁纸进程重载完成。
+     *
+     * @return `true` 表示停用成功；`false` 表示旧服务清除失败且原目标已保留。
      */
-    suspend fun disable(ctx: Context, state: MaskUiState, target: RunningWallpaper) {
-        when (target.chain) {
-            WallpaperChain.PARALLAX -> state.disableParallax()
+    suspend fun disable(
+        ctx: Context,
+        state: MaskUiState,
+        target: RunningWallpaper,
+        silent: Boolean = false,
+    ): Boolean {
+        val ok = when (target.chain) {
+            WallpaperChain.PARALLAX -> state.disableParallaxAndAwait(silent = silent)
             WallpaperChain.SPATIAL -> if (target.mode == WallpaperMode.SERVICE) {
                 withContext(Dispatchers.IO) {
-                    SpatialServiceMode.disable(ctx) { SpatialServiceTarget.clear(it) }
+                    SpatialServiceMode.disable(ctx, SpatialWallpaperService::class.java) {
+                        SpatialServiceTarget.clear(it)
+                    }
                 }
             } else {
-                SpatialControl.disable(ctx)
+                SpatialControl.disable(ctx, toastText = if (silent) null else "空间壁纸已关闭")
+                true
             }
-            WallpaperChain.RASTER -> if (target.mode == WallpaperMode.SERVICE) {
-                withContext(Dispatchers.IO) {
-                    SpatialServiceMode.disable(ctx) { RasterServiceTarget.clear(it) }
+            WallpaperChain.RASTER -> {
+                RasterApplySeq.invalidate()
+                if (target.mode == WallpaperMode.SERVICE) {
+                    withContext(Dispatchers.IO) {
+                        SpatialServiceMode.disable(ctx, RasterWallpaperService::class.java) {
+                            RasterServiceTarget.clear(it)
+                        }
+                    }
+                } else {
+                    // 冲突关闭保持**静默**（用户点的是"关闭并应用"，紧接着会有自己的 toast）。
+                    RasterControl.disable(ctx, null)
+                    true
                 }
-            } else {
-                // 冲突关闭保持**静默**（用户点的是"关闭并应用"，紧接着会有自己的 toast）。
-                RasterControl.disable(ctx, null)
             }
-            WallpaperChain.ALIVE -> AliveControl.disable(ctx, null)
-            WallpaperChain.ALIVE_DYNAMIC -> AliveDynamicControl.disable(ctx, null)
-            WallpaperChain.INFINITY -> InfinityControl.disable(ctx, null)
+            WallpaperChain.ALIVE -> {
+                AliveControl.disable(ctx, null)
+                true
+            }
+            WallpaperChain.ALIVE_DYNAMIC -> {
+                AliveDynamicControl.disable(ctx, null)
+                true
+            }
+            WallpaperChain.INFINITY -> {
+                InfinityControl.disable(ctx, null)
+                true
+            }
             WallpaperChain.VIVO_FLASH, WallpaperChain.VIVO_LIQUID -> withContext(Dispatchers.IO) {
                 com.frederic22.hyperextreme.vivo.VivoWallpaperApply.disableSideSpecific(ctx)
             }
         }
+        invalidateCache()
+        return ok
     }
 
     /** 弹窗正文：「当前**XX**已生效，应用**YY**需先关闭」。 */

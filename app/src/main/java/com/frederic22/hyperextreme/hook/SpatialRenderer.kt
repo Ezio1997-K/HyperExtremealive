@@ -1418,6 +1418,38 @@ internal object SpatialRenderer {
         }
     }
 
+    /** 原地热更新显示区域 uniform（不销毁 SurfaceControl / 不重载纹理，消除热刷新闪屏空档）。 */
+    fun updateCrop(propCrop: String) {
+        val h = handler ?: return
+        h.post {
+            if (runningKey == null) return@post
+            val cropVals = com.frederic22.hyperextreme.spatial.SpatialCrop.decodeProp(propCrop)
+            runningCropScale = cropVals?.get(0) ?: 1f
+            runningCropOffX = cropVals?.get(1) ?: 0f
+            runningCropOffY = cropVals?.get(2) ?: 0f
+            HookRuntime.log(
+                "SPATIAL 原地更新显示区域：scale=${"%.4f".format(runningCropScale)} " +
+                    "offset=(${"%.4f".format(runningCropOffX)}, ${"%.4f".format(runningCropOffY)})",
+            )
+            requestDraw(force = true)
+        }
+    }
+
+    /** **强制重建**：同 key 改过显示区域时调用，在 GL 单线程上原子先停再启。 */
+    fun restart(ctx: Context?, key: String, scope: Int) {
+        if (ctx == null) {
+            HookRuntime.log("SPATIAL 重建失败：拿不到 Context")
+            return
+        }
+        val app = ctx.applicationContext ?: ctx
+        val h = ensureHandler()
+        h.post {
+            runCatching { stopInternal("参数热更新重建") }
+            runCatching { startInternal(app, key, scope) }
+                .onFailure { HookRuntime.log("SPATIAL 重建异常：${it.javaClass.simpleName}: ${it.message}") }
+        }
+    }
+
     /** 停止并拆掉所有层（幂等）。 */
     fun stop() {
         val h = handler ?: return

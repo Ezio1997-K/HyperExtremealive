@@ -31,6 +31,16 @@ public interface VivoScene extends AutoCloseable {
         return null;
     }
 
+    /** 双 Engine 解锁前静默预渲染一帧 `texProg=1.0` 到隐藏桌面缓冲，返回 true 表示本次实际完成了绘制。 */
+    default boolean preArmUnlockDissolve(long now) throws Exception {
+        return false;
+    }
+
+    /** 灭屏未解锁时清除隐藏桌面预渲染态，返回 true 表示本次实际完成了重绘。 */
+    default boolean clearUnlockDissolvePreArm(long now) throws Exception {
+        return false;
+    }
+
     /**
      * 主线程预停：由 `VivoWallpaperService.onDestroy()` / `onSurfaceDestroyed()` 在主线程先行调用，
      * 停止控制器与注销传感器，避免 GL 线程释放阶段反等主线程造成双向死锁。

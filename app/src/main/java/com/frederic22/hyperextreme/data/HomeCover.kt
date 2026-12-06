@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.frederic22.hyperextreme.spatial.SpatialDepth
+import com.frederic22.hyperextreme.ui.TriStatePreviewRenderer
 import com.frederic22.hyperextreme.ui.WallpaperChain
 import com.frederic22.hyperextreme.ui.WallpaperConflict
 import com.frederic22.hyperextreme.ui.WallpaperMode
@@ -155,7 +156,7 @@ internal object HomeCover {
      * 返回值里带上**来源** —— 主页要靠它判断「当前这张图是否吃自定义背景的显示区域」
      *（只有 [Source.CUSTOM] 才吃，见 [imageSource]）。
      */
-    private fun resolve(ctx: Context, followApp: Boolean): Pair<File?, Source> {
+    private suspend fun resolve(ctx: Context, followApp: Boolean): Pair<File?, Source> {
         val synced = if (followApp) runningCover(ctx) else null
         if (synced != null) return synced to Source.SYNCED
         val custom = HomeBg.customFile(ctx).takeIf { it.isFile }
@@ -178,7 +179,7 @@ internal object HomeCover {
      *
      * 只在 IO 线程调用（服务模式下会走 `WallpaperManager` 的跨进程查询）。
      */
-    private fun runningCover(ctx: Context): File? {
+    private suspend fun runningCover(ctx: Context): File? {
         val prefs = MaskPrefs(ctx)
         // 与主页「当前应用」卡、冲突弹窗共用同一份判据：三处对「在不在跑」永远一个答案。
         // 这里从 prefs 取视差状态，不读 MaskUiState（本函数跑在 IO 线程）。
@@ -225,7 +226,14 @@ internal object HomeCover {
                 WallpaperChain.INFINITY -> {
                     val v = prefs.infinityActiveVariant
                     if (v <= 0) return@runCatching null
-                    InfinityStyleSpec.coverFile(ctx, v)
+                    // 避免内置 240×493 / 360×740 缩略图铺满主页 5 倍拉伸发糊：离屏渲染 1080×2400 单帧并磁盘缓存
+                    TriStatePreviewRenderer.getOrRenderInfinityHomeCover(
+                        ctx = ctx,
+                        variant = v,
+                        dark = prefs.infinityDark,
+                        starCount = prefs.infinityStarCount,
+                        s8Enhanced = prefs.infinityS8Enhanced,
+                    ) ?: InfinityStyleSpec.coverFile(ctx, v)
                 }
 
                 WallpaperChain.VIVO_FLASH, WallpaperChain.VIVO_LIQUID -> VivoPresetStore.activeCoverFile(ctx)

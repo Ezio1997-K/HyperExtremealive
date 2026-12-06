@@ -41,6 +41,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.frederic22.hyperextreme.data.AliveDynamicStyleSpec
+import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.hook.alivedynamic.AliveDynamicScene
 import com.frederic22.hyperextreme.hook.alivedynamic.GradientScene
 import com.frederic22.hyperextreme.hook.infinity.InfinityGeometryMotion
@@ -55,6 +56,8 @@ import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.squircle.squircleClip
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -75,20 +78,36 @@ internal object TriStatePreviewRenderer {
 
     private const val PREVIEW_W = 240
     private const val PREVIEW_H = 534
+    private const val HOME_COVER_W = 1080
+    private const val HOME_COVER_H = 2400
+    private const val HOME_COVER_DIR = "infinity_home_covers"
+    private const val HOME_COVER_JPEG_QUALITY = 92
 
     private val mutex = Mutex()
 
     // 缓存最近 16 组三态缩略图（不主动 recycle，避免 Compose Crossfade 持有引用抛异常）
     private val cache = LruCache<String, TriStateBitmaps>(16)
 
-    fun cachedInfinity(variant: Int, dark: Boolean): TriStateBitmaps? =
-        cache.get(infinityKey(variant, dark))
+    fun cachedInfinity(
+        variant: Int,
+        dark: Boolean,
+        starCount: Int = MaskPrefs.INFINITY_STAR_DEFAULT,
+        s8Enhanced: Boolean = true,
+    ): TriStateBitmaps? =
+        cache.get(infinityKey(variant, dark, starCount, s8Enhanced))
 
     fun cachedAliveDynamic(variant: Int, dark: Boolean, keepLock: Boolean): TriStateBitmaps? =
         cache.get(adynKey(variant, dark, keepLock))
 
-    suspend fun renderInfinity(ctx: Context, variant: Int, dark: Boolean): TriStateBitmaps {
-        val key = infinityKey(variant, dark)
+    suspend fun renderInfinity(
+        ctx: Context,
+        variant: Int,
+        dark: Boolean,
+        starCount: Int = MaskPrefs.INFINITY_STAR_DEFAULT,
+        s8Enhanced: Boolean = true,
+    ): TriStateBitmaps {
+        val normStars = MaskPrefs.normalizeInfinityStarCount(starCount)
+        val key = infinityKey(variant, dark, normStars, s8Enhanced)
         cache.get(key)?.let { return it }
         val result = mutex.withLock {
             currentCoroutineContext().ensureActive()
@@ -106,19 +125,19 @@ internal object TriStatePreviewRenderer {
                         currentCoroutineContext().ensureActive()
                         motion.change(0, animate = false)
                         motion.advance(1_000_000_000L)
-                        scene.render(motion, dark)
+                        scene.render(motion, dark, normStars, s8Enhanced)
                         val aod = readPixelsBitmap(PREVIEW_W, PREVIEW_H)
 
                         currentCoroutineContext().ensureActive()
                         motion.change(1, animate = false)
                         motion.advance(2_000_000_000L)
-                        scene.render(motion, dark)
+                        scene.render(motion, dark, normStars, s8Enhanced)
                         val lockBmp = readPixelsBitmap(PREVIEW_W, PREVIEW_H)
 
                         currentCoroutineContext().ensureActive()
                         motion.change(2, animate = false)
                         motion.advance(3_000_000_000L)
-                        scene.render(motion, dark)
+                        scene.render(motion, dark, normStars, s8Enhanced)
                         val deskBmp = readPixelsBitmap(PREVIEW_W, PREVIEW_H)
 
                         TriStateBitmaps(aod = aod, lock = lockBmp, desk = deskBmp)
@@ -134,6 +153,87 @@ internal object TriStatePreviewRenderer {
         }
         if (result.lock != null) cache.put(key, result)
         return result
+    }
+
+    /**
+     * 按需生成主页用高清 Infinity 封面（`1080×2400` 锁屏态单帧离屏 Pbuffer 渲染，+0 KB 资源增量）：
+     * - 优先命中磁盘缓存 `cacheDir/infinity_home_covers/<key>.jpg`；
+     * - 首次未命中时在调用方 IO 线程持 [mutex] 渲染 1 帧并原子落盘，结束后立即销毁 EGL 上下文与临时 Bitmap；
+     * - 任意异常安全返回 `null`，由调用方回退内置缩略图 `coverFile`。
+     */
+    suspend fun getOrRenderInfinityHomeCover(
+        ctx: Context,
+        variant: Int,
+        dark: Boolean,
+        starCount: Int = MaskPrefs.INFINITY_STAR_DEFAULT,
+        s8Enhanced: Boolean = true,
+    ): File? {
+        val app = ctx.applicationContext ?: ctx
+        val normStars = MaskPrefs.normalizeInfinityStarCount(starCount)
+        val dir = File(app.cacheDir, HOME_COVER_DIR)
+        val out = File(dir, infinityHomeCoverFileName(variant, dark, normStars, s8Enhanced))
+        if (out.isFile && out.length() > 0L) return out
+
+        return mutex.withLock {
+            currentCoroutineContext().ensureActive()
+            if (out.isFile && out.length() > 0L) return@withLock out
+            var bmp: Bitmap? = null
+            val tmp = File(dir, "${out.name}.tmp")
+            try {
+                dir.mkdirs()
+                bmp = renderInPbuffer(HOME_COVER_W, HOME_COVER_H) {
+                    val scene = InfinityGlScene.create(app.assets, variant, HOME_COVER_W, HOME_COVER_H)
+                    try {
+                        val motion = if (variant >= 811) {
+                            InfinityGeometryMotion(variant, 1)
+                        } else {
+                            InfinityMotion(variant, 1)
+                        }
+                        currentCoroutineContext().ensureActive()
+                        motion.change(1, animate = false)
+                        motion.advance(2_000_000_000L)
+                        scene.render(motion, dark, normStars, s8Enhanced)
+                        readPixelsBitmap(HOME_COVER_W, HOME_COVER_H)
+                    } finally {
+                        runCatching { scene.close() }
+                    }
+                }
+                val encodedOk = FileOutputStream(tmp).use { fos ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, HOME_COVER_JPEG_QUALITY, fos)
+                }
+                if (encodedOk && tmp.isFile && tmp.length() > 0L) {
+                    if (out.exists()) out.delete()
+                    if (tmp.renameTo(out)) out else tmp.takeIf { it.isFile && it.length() > 0L }
+                } else {
+                    runCatching { tmp.delete() }
+                    null
+                }
+            } catch (e: CancellationException) {
+                runCatching { tmp.delete() }
+                throw e
+            } catch (_: Throwable) {
+                runCatching { tmp.delete() }
+                null
+            } finally {
+                bmp?.let { if (!it.isRecycled) runCatching { it.recycle() } }
+            }
+        }
+    }
+
+    internal fun infinityHomeCoverFileName(
+        variant: Int,
+        dark: Boolean,
+        starCount: Int,
+        s8Enhanced: Boolean,
+    ): String {
+        val d = if (dark) 1 else 0
+        return if (variant < 807) {
+            val normStars = MaskPrefs.normalizeInfinityStarCount(starCount)
+            val e = if (s8Enhanced) 1 else 0
+            "v${variant}_d${d}_s${normStars}_e${e}.jpg"
+        } else {
+            "v${variant}_d${d}.jpg"
+        }
     }
 
     suspend fun renderAliveDynamic(
@@ -325,31 +425,40 @@ internal object TriStatePreviewRenderer {
     }
 
     private fun readPixelsBitmap(width: Int, height: Int): Bitmap {
-        val raw = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
+        val rowStride = width * 4
+        val raw = ByteBuffer.allocateDirect(rowStride * height).order(ByteOrder.nativeOrder())
         GLES30.glFinish()
         GLES30.glReadPixels(0, 0, width, height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, raw)
-        val rgba = ByteArray(width * height * 4)
-        raw.rewind()
-        raw.get(rgba)
 
-        // OpenGL 原点在左下，垂直翻转并组装为 ARGB_8888
+        // OpenGL 原点在左下，逐行翻转并组装为 ARGB_8888（仅分配单行缓冲区，避免高分辨率双倍拷贝）
+        val rowBuf = ByteArray(rowStride)
         val pixels = IntArray(width * height)
-        val rowStride = width * 4
         for (y in 0 until height) {
-            val srcRow = (height - 1 - y) * rowStride
+            raw.position((height - 1 - y) * rowStride)
+            raw.get(rowBuf)
             val dstRow = y * width
             for (x in 0 until width) {
-                val p = srcRow + x * 4
-                val r = rgba[p].toInt() and 0xFF
-                val g = rgba[p + 1].toInt() and 0xFF
-                val b = rgba[p + 2].toInt() and 0xFF
+                val p = x * 4
+                val r = rowBuf[p].toInt() and 0xFF
+                val g = rowBuf[p + 1].toInt() and 0xFF
+                val b = rowBuf[p + 2].toInt() and 0xFF
                 pixels[dstRow + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
             }
         }
         return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
     }
 
-    private fun infinityKey(variant: Int, dark: Boolean): String = "inf:$variant:$dark"
+    private fun infinityKey(
+        variant: Int,
+        dark: Boolean,
+        starCount: Int,
+        s8Enhanced: Boolean,
+    ): String =
+        if (variant < 807) {
+            "inf:$variant:$dark:${MaskPrefs.normalizeInfinityStarCount(starCount)}:$s8Enhanced"
+        } else {
+            "inf:$variant:$dark"
+        }
 
     private fun adynKey(variant: Int, dark: Boolean, keepLock: Boolean): String =
         "adyn:$variant:$dark:$keepLock"

@@ -133,7 +133,7 @@ class RasterWallpaperService : WallpaperService() {
         private var vDim = 0
         private var groupDir: File? = null
         private var loadedKey: String? = null
-        private var loadedStamp = 0L
+        private var loadedContentVer = 0L
 
         /** 3 槽纹理环：够用「上一张 / 当前 / 下一张」，反向擦除不用重传。 */
         private val slotTex = IntArray(3)
@@ -228,7 +228,7 @@ class RasterWallpaperService : WallpaperService() {
                         path != "${RasterServiceTarget.NAME}.tmp"
                     ) return
                     // FileObserver 回调在它自己的线程；所有 GL 状态只能在 GL 线程改。
-                    gl?.post { runCatching { applyRealtimeParams() } }
+                    gl?.post { runCatching { onTargetFileChanged() } }
                 }
             }
             runCatching { obs.startWatching() }
@@ -238,6 +238,24 @@ class RasterWallpaperService : WallpaperService() {
         private fun stopTargetWatch() {
             runCatching { targetObserver?.stopWatching() }
             targetObserver = null
+        }
+
+        /**
+         * target 文件变化统一响应：
+         * 1. 若组 id 或内容版本号（切卡 / 编辑已应用组保存）变化 → 立即热重载组内容并重置基点重绘；
+         * 2. 否则走轻量实时通道（仅更新过渡效果 / 停顿归位 / 镜像，不重传纹理）。
+         */
+        private fun onTargetFileChanged() {
+            if (destroyed) return
+            val ctx = applicationContext
+            val key = RasterServiceTarget.readKey(ctx)
+            val contentVer = RasterServiceTarget.readContentVer(ctx)
+            if (key != loadedKey || contentVer != loadedContentVer) {
+                ensureContent(force = false)
+                if (surfaceReady) resetBase(redraw = true)
+                return
+            }
+            applyRealtimeParams()
         }
 
         /**
@@ -772,12 +790,12 @@ class RasterWallpaperService : WallpaperService() {
                     baseIndex = 0
                     groupDir = null
                     loadedKey = null
-                    loadedStamp = 0L
+                    loadedContentVer = 0L
                 }
                 return
             }
-            val stamp = RasterServiceTarget.stamp(ctx)
-            if (!force && key == loadedKey && stamp == loadedStamp) return
+            val contentVer = RasterServiceTarget.readContentVer(ctx)
+            if (!force && key == loadedKey && contentVer == loadedContentVer) return
             val dir = File(RasterStore.root(ctx), key)
             val group = RasterStore.load(dir)
             // 视频组的**素材在 `video` 字段，`items` 是空的**（视频光栅 2026-11-03 引入）。
@@ -791,7 +809,7 @@ class RasterWallpaperService : WallpaperService() {
             if (group == null || names.isNullOrEmpty()) {
                 log("组不存在或为空：$key")
                 loadedKey = key
-                loadedStamp = stamp
+                loadedContentVer = contentVer
                 return
             }
             dropTextures()
@@ -802,7 +820,7 @@ class RasterWallpaperService : WallpaperService() {
             val videoFile = group.videoFile
             gl?.post { if (videoFile != null) startVideo(videoFile) else stopVideo() }
             loadedKey = key
-            loadedStamp = stamp
+            loadedContentVer = contentVer
             // 张数变了 ⇒ 归位点跟着重算（关镜像时是中点，n 一变就换一张）。
             baseIndex = RasterGlCore.baseOf(images.size, mirror)
             log("组 OK key=$key imgs=${images.size} 归位点=#$baseIndex")

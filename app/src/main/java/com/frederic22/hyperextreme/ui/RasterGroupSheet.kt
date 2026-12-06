@@ -201,6 +201,7 @@ private const val SHEET_BADGE_INSET = 0.25f
 internal fun RasterGroupSheet(
     show: Boolean,
     group: RasterGroup?,
+    onSaved: (groupId: String, deleted: Boolean) -> Unit = { _, _ -> },
     onDismiss: () -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -376,6 +377,7 @@ internal fun RasterGroupSheet(
             // 原视频永远不在此列 —— 回滚要用。
             val dropVideos = importedVideos.filter { it != keepVideo }
 
+            var deletedGroup = false
             when {
                 // ⚠️ 用**打开时的快照**，不是实时 `group` —— 第一次收尾后页面已把 editing 置 null。
                 !save && isNewGroup -> RasterStore.deleteGroup(g)
@@ -402,7 +404,10 @@ internal fun RasterGroupSheet(
                         RasterStore.deleteVideoFiles(g, it)
                     }
                 }
-                names.isEmpty() -> RasterStore.deleteGroup(g)
+                names.isEmpty() -> {
+                    RasterStore.deleteGroup(g)
+                    deletedGroup = true
+                }
                 else -> {
                     persist(null)
                     // 新建的组排到第一个（2026-11-05）：顺序持久化在 `rasterGroupOrder` 里，
@@ -420,6 +425,9 @@ internal fun RasterGroupSheet(
                     originalVideo?.let { RasterStore.deleteVideoFiles(g, it) }
                     dropVideos.forEach { RasterStore.deleteVideoFiles(g, it) }
                 }
+            }
+            if (save) {
+                onSaved(g.id, deletedGroup)
             }
         }
         onDismiss()

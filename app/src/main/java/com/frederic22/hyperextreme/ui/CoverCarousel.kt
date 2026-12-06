@@ -197,6 +197,9 @@ internal fun CoverCarousel(
      * 「`items` 变空的那一帧」创建的，晚一帧就会看到新建卡先瞬移到中间再滑回来。
      */
     onClearSettled: () -> Unit = {},
+    /** 外部编程跳转目标页（如三级页切样式后同步二级轮播居中卡）；[scrollToToken] 递增时触发。 */
+    scrollToPage: Int = -1,
+    scrollToToken: Int = 0,
 ) {
     val density = LocalDensity.current
     val haptic = rememberClickHaptic()
@@ -285,6 +288,11 @@ internal fun CoverCarousel(
         val maxPageIndex = if (showNewCard) items.size else (items.size - 1).coerceAtLeast(0)
         // 页数会随增删变化，但 `settledPage` 必须是**单实例**（否则每项 remember 会抓着旧对象）。
         val pageCountState = rememberUpdatedState(maxPageIndex)
+        LaunchedEffect(scrollToToken) {
+            if (scrollToToken > 0 && scrollToPage >= 0) {
+                listState.scrollToItem(scrollToPage.coerceIn(0, pageCountState.value))
+            }
+        }
         // 只有「已经吸附到位」才认页号：滚动中一律 -1，避免按钮文案在滑动过程中乱跳。
         // `remember(centerPos)` 是必须的：布局尺寸变化时会重建 `centerPos` 这个 State 实例，
         // 这里若还抓着旧实例，判定就永远停在旧坐标上。

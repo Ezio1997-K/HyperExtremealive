@@ -16,24 +16,44 @@ import java.io.File
  */
 internal object SpatialServiceTarget {
 
-    private const val NAME = "service_target.json"
+    /** 供 [SpatialWallpaperService] 的 `FileObserver` 过滤文件名。 */
+    internal const val NAME = "service_target.json"
 
     private fun file(ctx: Context) = File(ctx.filesDir, NAME)
     private fun tmp(ctx: Context) = File(ctx.filesDir, "$NAME.tmp")
 
-    /** 主进程：点「跳转到服务页设置」后记下要渲染的 key。 */
-    fun write(ctx: Context, key: String) {
-        runCatching {
-            val json = org.json.JSONObject()
+    /**
+     * 原子写入并校验重命名结果：异常不吞、重命名失败不直接覆写正式文件，避免破坏原 target。
+     */
+    internal fun writeAtomically(
+        target: File,
+        tmp: File,
+        content: String,
+        renameOp: (File, File) -> Boolean = { src, dst -> src.renameTo(dst) },
+    ): Boolean = try {
+        target.parentFile?.mkdirs()
+        tmp.writeText(content)
+        val ok = renameOp(tmp, target)
+        if (!ok) {
+            runCatching { tmp.delete() }
+            false
+        } else {
+            true
+        }
+    } catch (_: Throwable) {
+        runCatching { tmp.delete() }
+        false
+    }
+
+    /** 主进程：点「跳转到服务页设置」或热切卡后原子记下要渲染的 key。 */
+    fun write(ctx: Context, key: String): Boolean {
+        val payload = runCatching {
+            org.json.JSONObject()
                 .put("key", key)
                 .put("at", System.currentTimeMillis())
-            val f = tmp(ctx)
-            f.writeText(json.toString())
-            if (!f.renameTo(file(ctx))) {
-                file(ctx).writeText(json.toString())
-                f.delete()
-            }
-        }
+                .toString()
+        }.getOrNull() ?: return false
+        return writeAtomically(file(ctx), tmp(ctx), payload)
     }
 
     /** 主进程：点「恢复到系统默认壁纸」时清掉，免得壁纸进程下次可见还去加载。 */

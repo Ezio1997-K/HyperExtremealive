@@ -31,6 +31,7 @@ import com.frederic22.hyperextreme.data.RunLog
 import com.frederic22.hyperextreme.data.SpatialControl
 import com.frederic22.hyperextreme.data.SystemUiPackageName
 import com.frederic22.hyperextreme.data.UpdateChecker
+import com.frederic22.hyperextreme.data.WallpaperProc
 import com.frederic22.hyperextreme.data.WallpaperVersion
 import com.frederic22.hyperextreme.hook.HookRuntime
 import com.frederic22.hyperextreme.hook.ParallaxBg
@@ -882,35 +883,68 @@ class MaskUiState(
      */
     fun disableParallax() {
         scope.launch {
-            busy = true
-            prefs.setParallaxBgActive(false)
-            // 基准随关闭清掉（下次开启时重记）；与 hook 侧自动关闭的收尾保持一致。
-            prefs.setParallaxWallpaperFp("")
-            // **系统属性同步成 0**：总开关关 ⇒ 桌面层级最终不生效，
-            // miwallpaper 侧的 ParallaxDesktopGuard 必须立刻停掉解锁动画抑制。
-            ParallaxCoverFlag.push(false)
-            // 注意：**不**动「视差效果覆盖桌面」那个选项 —— 它是独立开关，由用户自己管。
-            // 总开关关掉时，hook 端按「总开关 AND 覆盖选项」的判据自动销毁桌面层级。
-            val token = prefs.requestParallax()
-            sendParallaxCommand(token, on = false)
-            val acknowledged = withContext(Dispatchers.IO) { waitParallaxAck(token) }
-            if (!acknowledged) {
-                toast("已请求关闭，系统界面未响应（如仍显示请重启系统界面）", long = true)
-            }
-            // **兜底：桌面视差生效过就重载一次 miwallpaper**（用户 2026-10-21 定）。
-            // 关闭后层虽被 remove，但壁纸层（WallpaperWindowToken 及其子层）里可能仍有
-            // 历史残留的可见层 / 被改过的 matrix，只有 miwallpaper 重建壁纸层才彻底复位。
-            // 放在 ack 之后执行，避免打断 SystemUI 侧的收尾。
-            if (parallaxCoverDesktop) {
-                withContext(Dispatchers.IO) {
-                    runCatching { RootShell.run("killall com.miui.miwallpaper") }
+            disableParallaxAndAwait(silent = false)
+        }
+    }
+
+    /**
+     * 可等待的视差关闭流程：发送关闭命令并等待 SystemUI ACK；
+     * 若启用过桌面覆盖，同步重载 `com.miui.miwallpaper` 并等待进程就绪。
+     *
+     * 任意一步失败或超时均返回 `false` 并恢复可重试状态（防止偏好提前清零导致下次重试跳过收尾）。
+     */
+    suspend fun disableParallaxAndAwait(silent: Boolean = false): Boolean {
+        busy = true
+        return try {
+            val prevActive = prefs.parallaxBgActive
+            val prevFp = prefs.parallaxWallpaperFp
+            val needReloadWallpaperProc = parallaxCoverDesktop || prefs.parallaxCoverDesktop
+            val outcome = executeParallaxDisableFlow(
+                needReloadWallpaperProc = needReloadWallpaperProc,
+                prepareDisable = {
+                    prefs.setParallaxBgActive(false)
+                    prefs.setParallaxWallpaperFp("")
+                    ParallaxCoverFlag.push(false)
+                    val token = prefs.requestParallax()
+                    sendParallaxCommand(token, on = false)
+                    token
+                },
+                awaitAck = { token -> withContext(Dispatchers.IO) { waitParallaxAck(token) } },
+                killAndAwaitWallpaperProc = {
+                    withContext(Dispatchers.IO) {
+                        val killOk = runCatching {
+                            RootShell.run(
+                                "killall com.miui.miwallpaper >/dev/null 2>&1 || ! pidof com.miui.miwallpaper >/dev/null 2>&1",
+                            ).ok
+                        }.getOrDefault(false)
+                        if (!killOk) return@withContext false
+                        WallpaperProc.noteKill()
+                        WallpaperProc.awaitReady()
+                    }
+                },
+                restoreRetryableState = {
+                    if (prevActive) prefs.setParallaxBgActive(true)
+                    if (prevFp.isNotEmpty()) prefs.setParallaxWallpaperFp(prevFp)
+                    if (prevActive && needReloadWallpaperProc) ParallaxCoverFlag.push(true)
+                },
+            )
+            refreshLocal()
+            when (outcome) {
+                ParallaxDisableOutcome.SUCCESS -> {
+                    if (!silent) toast("视差壁纸已关闭")
+                    true
+                }
+                ParallaxDisableOutcome.ACK_TIMEOUT -> {
+                    if (!silent) toast("关闭视差壁纸超时，系统界面未响应（请重试或重启系统界面）", long = true)
+                    false
+                }
+                ParallaxDisableOutcome.RELOAD_FAILED -> {
+                    if (!silent) toast("壁纸进程重载失败或超时，请稍后重试", long = true)
+                    false
                 }
             }
+        } finally {
             busy = false
-            refreshLocal()
-            // 关闭成功补一句（2026-10-29 用户要求）。超时/未响应上面已经单独提示过，
-            // 这里只在真的收到 ack 时播报，避免"失败提示 + 成功提示"并存。
-            if (acknowledged) toast("视差壁纸已关闭")
         }
     }
 
@@ -1445,4 +1479,38 @@ internal fun String.toSizeOrNull(): Pair<Int, Int>? {
     val height = parts[1].trim().toIntOrNull() ?: return null
     if (width <= 0 || height <= 0) return null
     return width to height
+}
+
+internal enum class ParallaxDisableOutcome {
+    SUCCESS,
+    ACK_TIMEOUT,
+    RELOAD_FAILED,
+}
+
+/**
+ * 可单测的视差关闭状态机：ACK 或必要的壁纸进程重载任一步失败时立即恢复可重试状态并返回对应失败态。
+ */
+internal suspend fun executeParallaxDisableFlow(
+    needReloadWallpaperProc: Boolean,
+    prepareDisable: () -> Long,
+    awaitAck: suspend (Long) -> Boolean,
+    killAndAwaitWallpaperProc: suspend () -> Boolean,
+    restoreRetryableState: () -> Unit,
+): ParallaxDisableOutcome {
+    val token = prepareDisable()
+    var committed = false
+    try {
+        if (!awaitAck(token)) {
+            return ParallaxDisableOutcome.ACK_TIMEOUT
+        }
+        if (needReloadWallpaperProc && !killAndAwaitWallpaperProc()) {
+            return ParallaxDisableOutcome.RELOAD_FAILED
+        }
+        committed = true
+        return ParallaxDisableOutcome.SUCCESS
+    } finally {
+        if (!committed) {
+            restoreRetryableState()
+        }
+    }
 }

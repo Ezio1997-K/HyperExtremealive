@@ -47,6 +47,10 @@ public final class VivoLiquidScene implements VivoScene {
     private final VivoWallpaperZoom zoom = new VivoWallpaperZoom();
     private final VivoWallpaperDim dim = new VivoWallpaperDim();
     private final VivoDimPass dimPass = new VivoDimPass();
+    private final VivoGlassPass glassPass = new VivoGlassPass();
+    private final VivoGlassState glassState = new VivoGlassState();
+    private final VivoPhotoViewport staticCrop = new VivoPhotoViewport();
+    private final boolean lockEngine;
 
     private Object render;
     private Object controller;
@@ -77,6 +81,7 @@ public final class VivoLiquidScene implements VivoScene {
         int width,
         int height,
         int initialMode,
+        boolean lockEngine,
         Runnable invalidate
     ) throws Exception {
         this.api = new VivoCalls(runtime);
@@ -84,10 +89,13 @@ public final class VivoLiquidScene implements VivoScene {
         this.width = width;
         this.height = height;
         this.mode = initialMode;
+        this.lockEngine = lockEngine;
         this.invalidate = invalidate;
 
-        zoom.enabled(initialTarget.getWallpaperZoom(), initialMode, System.nanoTime());
-        dim.target(initialTarget.getAodBrightness(), initialMode, false, System.nanoTime());
+        long now = System.nanoTime();
+        zoom.enabled(initialTarget.getWallpaperZoom(), initialMode, now);
+        dim.target(initialTarget.getAodBrightness(), initialMode, false, now);
+        glassState.init(initialTarget.getTexStyle(), initialTarget.getTexScope(), initialMode, now, lockEngine);
 
         Bitmap photo = loadPhoto(runtime, initialTarget.getPhotoPath());
         Bitmap subject = loadMask(runtime, initialTarget.getSubjectPath(), initialTarget.getPhotoPath().isEmpty());
@@ -145,6 +153,11 @@ public final class VivoLiquidScene implements VivoScene {
 
             VivoPhotoViewport vp = new VivoPhotoViewport();
             vp.restore(initialTarget.getCropX(), initialTarget.getCropY(), initialTarget.getCropZoom());
+            staticCrop.dimensions(photo.getWidth(), photo.getHeight(), width, height);
+            staticCrop.restore(initialTarget.getCropX(), initialTarget.getCropY(), initialTarget.getCropZoom());
+            if (initialTarget.getApplyScope() == VivoFlashSpec.APPLY_SCOPE_LOCK_ONLY) {
+                glassPass.uploadPhoto(photo, displayP3);
+            }
             boolean backgroundArea = initialTarget.getArea() == VivoLiquidSpec.AREA_BACKGROUND;
             boolean flipY = !uprightLiquid();
 
@@ -314,6 +327,7 @@ public final class VivoLiquidScene implements VivoScene {
     @Override
     public void setVisible(boolean value) {
         if (closed) return;
+        boolean wasVisible = visible;
         if (visibilitySet && visible == value) {
             if (value) updateAnimation();
             return;
@@ -323,8 +337,11 @@ public final class VivoLiquidScene implements VivoScene {
         if (!value) {
             zoom.pause();
             dim.pause();
+            glassState.pauseToTarget();
             touchUntil = 0L;
             touching = false;
+        } else if (!wasVisible && !lockEngine && mode == 2) {
+            glassState.consumePreArmOnDesktopVisible(System.nanoTime());
         }
         updateAnimation();
         if (value) invalidate.run();
@@ -357,6 +374,7 @@ public final class VivoLiquidScene implements VivoScene {
         if (musicYielded && nextMode != 2) {
             zoom.mode(nextMode, false, now);
             dim.target(0f, nextMode, false, now);
+            glassState.onModeChanged(nextMode, false, now, lockEngine);
             touchUntil = 0L;
             touching = false;
             updateAnimation();
@@ -364,6 +382,7 @@ public final class VivoLiquidScene implements VivoScene {
         }
         zoom.mode(nextMode, animate, now);
         dim.target(target.getAodBrightness(), nextMode, animate, now);
+        glassState.onModeChanged(nextMode, animate, now, lockEngine);
         updateAnimation();
         if (visible) invalidate.run();
     }
@@ -382,6 +401,7 @@ public final class VivoLiquidScene implements VivoScene {
         if (cropChanged && layer != null) {
             VivoPhotoViewport vp = new VivoPhotoViewport();
             vp.restore(next.getCropX(), next.getCropY(), next.getCropZoom());
+            staticCrop.restore(next.getCropX(), next.getCropY(), next.getCropZoom());
             layer.crop(vp);
             if (liquidRegion != null) {
                 liquidRegion.updateCrop(next.getCropX(), next.getCropY(), next.getCropZoom());
@@ -409,6 +429,7 @@ public final class VivoLiquidScene implements VivoScene {
         if (aodBrightChanged) {
             dim.target(next.getAodBrightness(), mode, true, now);
         }
+        glassState.updateConfig(next.getTexStyle(), next.getTexScope(), mode, now, lockEngine);
         if (aodAnimChanged) {
             updateAnimation();
         }
@@ -420,11 +441,18 @@ public final class VivoLiquidScene implements VivoScene {
         if (visible) invalidate.run();
     }
 
+    private boolean isStaticDesktopMode() {
+        return target.getApplyScope() == VivoFlashSpec.APPLY_SCOPE_LOCK_ONLY
+            && mode == 2
+            && glassPass.hasPhotoTexture();
+    }
+
     @Override
     public boolean shouldKeepAnimating() {
         if (closed || !visible) return false;
         if (musicYielded && mode != 2) return false;
-        if (zoom.active() || dim.active()) return true;
+        if (zoom.active() || dim.active() || glassState.isAnimating()) return true;
+        if (target.getApplyScope() == VivoFlashSpec.APPLY_SCOPE_LOCK_ONLY && mode == 2) return false;
         if (SystemClock.uptimeMillis() < touchUntil) return true;
         if (mode == 0 && !target.getAodAnimation()) return false;
         return target.getLiquidAutoMotion();
@@ -433,6 +461,7 @@ public final class VivoLiquidScene implements VivoScene {
     private boolean shouldRunEngine() {
         if (!visible) return false;
         if (musicYielded && mode != 2) return false;
+        if (target.getApplyScope() == VivoFlashSpec.APPLY_SCOPE_LOCK_ONLY && mode == 2) return false;
         return mode != 0 || target.getAodAnimation();
     }
 
@@ -464,6 +493,7 @@ public final class VivoLiquidScene implements VivoScene {
     public void onTouch(int action, float x, float y) {
         if (closed || !visible || liquidRegion == null) return;
         if (mode == 0 || (musicYielded && mode != 2)) return;
+        if (target.getApplyScope() == VivoFlashSpec.APPLY_SCOPE_LOCK_ONLY && mode == 2) return;
         if (action == 0) {
             touching = liquidRegion.hit(x, y, drawnScale);
         }
@@ -489,12 +519,14 @@ public final class VivoLiquidScene implements VivoScene {
 
     @Override
     public boolean hitLiquidRegion(float x, float y) {
+        if (target.getApplyScope() == VivoFlashSpec.APPLY_SCOPE_LOCK_ONLY && mode == 2) return false;
         return !closed && liquidRegion != null && liquidRegion.hit(x, y, drawnScale);
     }
 
     @Override
     public boolean isLiquidAnimating() {
         if (closed || !visible || mode == 0 || (musicYielded && mode != 2)) return false;
+        if (target.getApplyScope() == VivoFlashSpec.APPLY_SCOPE_LOCK_ONLY && mode == 2) return false;
         if (SystemClock.uptimeMillis() < touchUntil) return true;
         return target.getLiquidAutoMotion();
     }
@@ -506,13 +538,48 @@ public final class VivoLiquidScene implements VivoScene {
     }
 
     @Override
+    public boolean preArmUnlockDissolve(long now) throws Exception {
+        if (closed || lockEngine) return false;
+        if (!glassState.preArmForUnlock()) return false;
+        drawAtInternal(now, 1f);
+        return true;
+    }
+
+    @Override
+    public boolean clearUnlockDissolvePreArm(long now) throws Exception {
+        if (closed || lockEngine) return false;
+        if (!glassState.clearPreArm()) return false;
+        drawAtInternal(now, 0f);
+        return true;
+    }
+
+    @Override
     public void drawAt(long now) throws Exception {
         if (closed) return;
+        float texProg = glassState.sample(now, mode, lockEngine);
+        drawAtInternal(now, texProg);
+    }
+
+    private void drawAtInternal(long now, float texProg) throws Exception {
         drain();
-        api.call(render, "glSurfaceDraw");
-        Object matrix = api.call(render, "getMatrixManager");
         float scale = zoom.sample(now);
         drawnScale = scale;
+        if (isStaticDesktopMode()) {
+            glassPass.drawStaticPhoto(
+                staticCrop,
+                scale,
+                width,
+                height,
+                glassState.activeStyle(),
+                texProg,
+                glassState.maskOffX(),
+                glassState.maskOffY()
+            );
+            dimPass.draw(dim.sample(now), width, height);
+            return;
+        }
+        api.call(render, "glSurfaceDraw");
+        Object matrix = api.call(render, "getMatrixManager");
         api.call(matrix, "c");
         try {
             api.call(matrix, "i", new Class<?>[]{float.class, float.class, float.class}, 0f, height * 0.1f * (1f - scale), 0f);
@@ -526,6 +593,16 @@ public final class VivoLiquidScene implements VivoScene {
         }
         if (regionPass != null && liquidRegion != null) {
             regionPass.draw(liquidRegion.crop, scale, width, height);
+        }
+        if (glassState.activeStyle() > VivoFlashSpec.TEX_STYLE_NONE && texProg > 0.001f) {
+            glassPass.drawFromFramebuffer(
+                width,
+                height,
+                glassState.activeStyle(),
+                texProg,
+                glassState.maskOffX(),
+                glassState.maskOffY()
+            );
         }
         dimPass.draw(dim.sample(now), width, height);
     }
@@ -582,6 +659,7 @@ public final class VivoLiquidScene implements VivoScene {
         main.removeCallbacksAndMessages(null);
         glTasks.clear();
         dimPass.close();
+        glassPass.close();
         if (layer != null) {
             layer.close();
             layer = null;

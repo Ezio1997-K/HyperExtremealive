@@ -249,6 +249,14 @@ class MaskProvider : ContentProvider() {
                 putBoolean(KEY_PARALLAX_COVER_DESKTOP, prefs.parallaxCoverDesktop)
             }
 
+            // 只读「熄屏特效」配置快照（供 SystemUI 重启后冷拉取，零副作用）。
+            METHOD_SCREENOFF_CONFIG -> Bundle().apply {
+                val snap = com.frederic22.hyperextreme.screenoff.ScreenOffPrefs.readSnapshot(appContext)
+                putString(KEY_SCREENOFF_CFG, snap.encoded)
+                putLong(KEY_SCREENOFF_GEN, snap.gen)
+                putLong(KEY_SCREENOFF_SEQ, snap.seq)
+            }
+
             METHOD_CONFIG -> Bundle().apply {
                 putLong(KEY_REVISION, prefs.revision)
                 putBoolean(KEY_VERBOSE, prefs.verboseLog)
@@ -662,6 +670,12 @@ class MaskProvider : ContentProvider() {
 
         /** 「视差效果覆盖桌面」的只读查询（2026-10-21，miwallpaper 侧专用）。 */
         const val METHOD_PARALLAX_COVER = "parallax_cover"
+
+        /** 独立模块「熄屏特效」只读配置快照（供 SystemUI 冷启动拉取）。 */
+        const val METHOD_SCREENOFF_CONFIG = "screenoff_config"
+        const val KEY_SCREENOFF_CFG = "screenoff_cfg"
+        const val KEY_SCREENOFF_GEN = "screenoff_gen"
+        const val KEY_SCREENOFF_SEQ = "screenoff_seq"
         const val METHOD_REPORT = "report"
         const val METHOD_CLEAR = "clear"
         const val METHOD_RELEASE = "release"

@@ -145,6 +145,18 @@ import kotlin.math.roundToInt
  *
  * @author 22Frederic
  */
+/**
+ * 跨页面实例共享的光栅应用/切换单调请求序号：
+ * 页面销毁、重进、切模式或跨链关闭光栅时均自增，彻底杜绝旧页面的异步视频优化回调回写 target。
+ */
+internal object RasterApplySeq {
+    private val seq = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun next(): Long = seq.incrementAndGet()
+    fun current(): Long = seq.get()
+    fun invalidate(): Long = seq.incrementAndGet()
+}
+
 @Composable
 internal fun RasterWallpaperDetail(state: MaskUiState) {
     val ctx = LocalContext.current
@@ -204,7 +216,11 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
             }
         }
         prefs.registerListener(listener)
-        onDispose { prefs.unregisterListener(listener) }
+        onDispose {
+            // 页面销毁时立即使本页发起的待处理异步优化回调失效，防止跨页面回写 target
+            RasterApplySeq.invalidate()
+            prefs.unregisterListener(listener)
+        }
     }
 
     LaunchedEffect(reload) {
@@ -302,9 +318,6 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     var noMoreWarn by remember { mutableStateOf(false) }
     // 「请确认」确认框。
     var showClearAll by remember { mutableStateOf(false) }
-    // 功能冲突（2026-11-04）：视差 / 空间任一在跑时不许应用。
-    var showConflict by remember { mutableStateOf(false) }
-    var conflictOther by remember { mutableStateOf<RunningWallpaper?>(null) }
 
     /**
      * **正在渲染的那一组**的 id；没在生效 / 没在跑时是空串。
@@ -356,19 +369,6 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     fun applyGroupNow(g: RasterGroup) {
         haptic()
         if (mountMode == RASTER_MOUNT_SERVICE) {
-            // **服务模式只写 target 文件**（真值在壁纸进程），不落 `prefs.rasterActiveId`。
-            // 2026-11-07：以前无条件写 prefs ⇒ 点过「跳转系统页」就算"已启用"，
-            // 哪怕用户在系统页什么都没设。现在启用态一律以 `SpatialServiceMode.isRunning` 为准。
-            serviceTargetId = g.id
-        } else {
-            prefs.setRasterActiveId(g.id)
-            activeId = g.id
-        }
-        // 应用即置顶，但**只写顺序、不动当前列表**（2026-11-05 用户明确）：
-        // 点应用的这一刻卡片留在原位，退出页面重进时才刷新到第一个；
-        // 关闭应用也不清顺序 ⇒ 重进仍在第一个。
-        prefs.setRasterGroupOrder(listOf(g.id) + prefs.rasterGroupOrder.filterNot { it == g.id })
-        if (mountMode == RASTER_MOUNT_SERVICE) {
             // 权限预检（与空间壁纸页同一条，2026-11-03）：没有「动态壁纸服务」权限时
             // `LiveWallpaperChange` 会**静默 finish**（startActivity 不抛异常），
             // 用户看到的就是「点了一下，什么都没发生」。
@@ -377,19 +377,29 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
                 DynamicWallpaperPermission.openSettings(ctx)
                 return
             }
-            RasterServiceTarget.write(
+            val written = RasterServiceTarget.write(
                 ctx, g.id, prefs.rasterMaxAngle, prefs.rasterTransition, prefs.rasterSettle,
                 g.mirror,
             )
+            if (!written) {
+                Toast.makeText(ctx, "应用失败，无法写入壁纸配置", Toast.LENGTH_SHORT).show()
+                return
+            }
+            serviceTargetId = g.id
+            prefs.setRasterGroupOrder(listOf(g.id) + prefs.rasterGroupOrder.filterNot { it == g.id })
             SpatialServiceMode.openPicker(ctx, RasterWallpaperService::class.java)
             Toast.makeText(ctx, "请在系统服务页设置生效范围", Toast.LENGTH_LONG).show()
         } else {
+            prefs.setRasterActiveId(g.id)
+            activeId = g.id
+            prefs.setRasterGroupOrder(listOf(g.id) + prefs.rasterGroupOrder.filterNot { it == g.id })
             // 景深开关随「应用」一起下发（生效中改它只写 prefs，下一次应用才生效 —— 与空间壁纸同语义）。
             // 「左右镜像展示」是组级属性 ⇒ 跟着这一组一起推（2026-11-13）。
             RasterFlag.push(
                 true, g.id, prefs.rasterScope, prefs.rasterLockDepth,
                 prefs.rasterMaxAngle, prefs.rasterTransition, prefs.rasterSettle,
                 g.mirror,
+                ver = System.currentTimeMillis().toString(),
             )
             // 记「壁纸基准」（2026-11-05）：aod 侧的换壁纸检测拿它当比对值，判据一变就无条件关闭
             // 光栅壁纸。判据要读模板文件 ⇒ 放后台、不阻塞点按；算不出来就留空 —— hook 侧会
@@ -412,36 +422,63 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     }
 
     /**
-     * 「应用」的入口（2026-11-15）。
-     *
-     * 1. 服务模式**不早退**：即使 id 没变也要重新写 target + 拉起系统页
-     *    （用户可能刚从系统页把壁纸换回去了，这时点「跳转系统页」必须能重来）；
-     *    那条链不碰 miwallpaper 的 leash，不需要等重载。
-     * 2. **功能冲突检测**（2026-11-04 用户要求，三侧统一）：视差 / 空间任一在跑就不许应用 ——
-     *    三条链都靠"压住系统壁纸"工作，同时开会互相盖。
-     * 3. LSPosed 链：先确认壁纸进程可注入 —— 关闭光栅不会杀进程，但**关闭空间 / Alive 会**
-     *    （400ms 后的一刀）。撞上那个窗口推属性 = 新层刚挂上就被父 leash 带走，而光栅渲染器
-     *    **没有** leash 自检，不会自愈。
+     * 服务模式已在运行时切换卡片：直接原子重写 target 文件并触发壁纸进程 FileObserver 热切换，
+     * 无需再跳系统壁纸选择页；携带跨页面单调请求序号并在写 target 前重核最新序号与服务状态。
      */
-    fun applyGroup(g: RasterGroup) {
-        if (mountMode != RASTER_MOUNT_SERVICE && g.id == activeId) return
-        val other = WallpaperConflict.running(ctx, state, WallpaperChain.RASTER)
-        if (other != null) {
-            conflictOther = other
-            showConflict = true
+    fun hotSwitchServiceGroup(g: RasterGroup, expectedSeq: Long = RasterApplySeq.next()) {
+        if (RasterApplySeq.current() != expectedSeq) return
+        val video = g.video
+        if (video != null && !KeyframeOptimizer.isPlayable(g, video)) {
+            AppToast.show(ctx, "正在优化视频性能，完成后自动切换", long = true)
+            KeyframeOptimizer.ensure(ctx, g, video) { ok, why ->
+                if (RasterApplySeq.current() != expectedSeq) return@ensure
+                val liveRunning = SpatialServiceMode.isRunning(ctx, RasterWallpaperService::class.java)
+                serviceRunning = liveRunning
+                if (prefs.rasterMountMode != RASTER_MOUNT_SERVICE || !liveRunning) return@ensure
+                val latest = groups.firstOrNull { it.id == g.id } ?: return@ensure
+                if (ok) {
+                    hotSwitchServiceGroup(latest, expectedSeq)
+                } else {
+                    AppToast.show(ctx, "视频性能优化失败，无法切换", long = true)
+                    RunLog.append(
+                        ctx,
+                        "光栅壁纸 · 视频性能优化",
+                        listOf("组 ${g.id}，视频 $video", "切换前优化失败：$why"),
+                        ok = false,
+                    )
+                }
+            }
             return
         }
-        // **播放版本闸门**（2026-11-29 用户定）：只允许「全关键帧 + 带索引」的视频被应用。
-        // 导入成功就会自动优化，所以这里通常是直接过的；走到优化分支只有两种可能：
-        //   ① 优化时模块被关 / 进程被杀，转码没跑完；
-        //   ② 老数据（1101069 之前的组还没优化过）。
-        // 转码只要几秒，所以先提示、转完自动续跑，不让用户再点一次。
+        val liveRunning = SpatialServiceMode.isRunning(ctx, RasterWallpaperService::class.java)
+        serviceRunning = liveRunning
+        if (RasterApplySeq.current() != expectedSeq) return
+        if (prefs.rasterMountMode != RASTER_MOUNT_SERVICE || !liveRunning) return
+        val written = RasterServiceTarget.write(
+            ctx, g.id, prefs.rasterMaxAngle, prefs.rasterTransition, prefs.rasterSettle,
+            g.mirror, bumpContent = true,
+        )
+        if (!written) {
+            Toast.makeText(ctx, "切换失败，无法写入壁纸配置", Toast.LENGTH_SHORT).show()
+            return
+        }
+        haptic()
+        serviceTargetId = g.id
+        prefs.setRasterGroupOrder(listOf(g.id) + prefs.rasterGroupOrder.filterNot { it == g.id })
+        Toast.makeText(ctx, "光栅壁纸已切换为当前组合", Toast.LENGTH_SHORT).show()
+    }
+
+    fun applyGroup(g: RasterGroup, expectedSeq: Long = RasterApplySeq.next()) {
+        if (RasterApplySeq.current() != expectedSeq) return
+        if (mountMode != RASTER_MOUNT_SERVICE && g.id == activeId) return
         val video = g.video
         if (video != null && !KeyframeOptimizer.isPlayable(g, video)) {
             AppToast.show(ctx, "正在优化视频性能，完成后自动应用", long = true)
             KeyframeOptimizer.ensure(ctx, g, video) { ok, why ->
+                if (RasterApplySeq.current() != expectedSeq) return@ensure
+                val latest = groups.firstOrNull { it.id == g.id } ?: return@ensure
                 if (ok) {
-                    applyGroup(g)
+                    applyGroup(latest, expectedSeq)
                 } else {
                     AppToast.show(ctx, "视频性能优化失败，无法应用", long = true)
                     RunLog.append(
@@ -454,10 +491,19 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
             }
             return
         }
-        if (mountMode == RASTER_MOUNT_SERVICE) {
-            applyGroupNow(g)
-        } else {
-            WallpaperProc.applyWhenReady(ctx) { applyGroupNow(g) }
+        scope.launch {
+            if (RasterApplySeq.current() != expectedSeq) return@launch
+            if (!WallpaperConflict.disableAllOthers(ctx, state, WallpaperChain.RASTER)) {
+                return@launch
+            }
+            if (RasterApplySeq.current() != expectedSeq) return@launch
+            if (prefs.rasterMountMode == RASTER_MOUNT_SERVICE) {
+                applyGroupNow(g)
+            } else {
+                WallpaperProc.applyWhenReady(ctx) {
+                    if (RasterApplySeq.current() == expectedSeq) applyGroupNow(g)
+                }
+            }
         }
     }
 
@@ -466,28 +512,31 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
      *
      * 两项都是纯渲染参数：不动 active / key / 图，不重建渲染器，也不重载纹理。
      * * LSPosed：整批推属性，轮询线程读到变化后热更新 + 立刻归位；
-     * * 服务：重写 target 文件，壁纸进程的 `FileObserver` 收到后热更新 + 立刻归位。
-     *
-     * ⚠️ 角度 `rasterMaxAngle` **故意不进这条通道**：分母变了会让当前画面跳图，
-     * 按用户决定仍维持「下一次替换 / 下一次可见」才生效。这里只是把当前值原样带上，
-     * 渲染侧实时通道不读它。
+     * * 服务：重写 target 文件（显式 `bumpContent = false`），校验写入返回值失败则返回 `false` 供 UI 回滚。
      */
-    fun pushRealtime(transition: Int, settleOn: Boolean) {
+    fun pushRealtime(transition: Int, settleOn: Boolean): Boolean {
         // 「左右镜像展示」是组级属性、实时通道不读它，但推属性/target 时必须**带上当前在跑那一组的值**，
         // 否则会被默认值（开）覆盖，下次重启渲染器时归位点就漂了（2026-11-13）。
         val runningMirror = groups.firstOrNull { it.id == inUseId }?.mirror ?: true
         if (mountMode == RASTER_MOUNT_SERVICE) {
             if (serviceRunning && serviceTargetId.isNotEmpty()) {
-                RasterServiceTarget.write(
+                val written = RasterServiceTarget.write(
                     ctx, serviceTargetId, prefs.rasterMaxAngle, transition, settleOn, runningMirror,
+                    bumpContent = false,
                 )
+                if (!written) {
+                    Toast.makeText(ctx, "保存光栅参数失败，请重试", Toast.LENGTH_SHORT).show()
+                    return false
+                }
             }
         } else if (inUseId.isNotEmpty()) {
             RasterFlag.push(
                 true, inUseId, prefs.rasterScope, prefs.rasterLockDepth,
                 prefs.rasterMaxAngle, transition, settleOn, runningMirror,
+                ver = null,
             )
         }
+        return true
     }
 
     /**
@@ -499,19 +548,26 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     fun clearActive() {
         // 判据用真实运行态：服务模式 `activeId` 恒空，只看它会误早退。
         if (inUseId.isEmpty() && activeId.isEmpty() && !serviceRunning) return
+        RasterApplySeq.invalidate()
         haptic()
         if (mountMode == RASTER_MOUNT_SERVICE) {
             scope.launch {
-                withContext(Dispatchers.IO) {
-                    SpatialServiceMode.disable(ctx) { RasterServiceTarget.clear(it) }
+                val ok = withContext(Dispatchers.IO) {
+                    SpatialServiceMode.disable(ctx, RasterWallpaperService::class.java) {
+                        RasterServiceTarget.clear(it)
+                    }
                 }
                 serviceRunning = SpatialServiceMode.isRunning(ctx, RasterWallpaperService::class.java)
-                prefs.setRasterActiveId(null)
-                // 壁纸基准随关闭一起清 —— 下次应用时重记（与空间同语义）。
-                prefs.setRasterWallpaperFp("")
-                activeId = ""
-                serviceTargetId = ""
-                Toast.makeText(ctx, "已恢复到系统默认壁纸", Toast.LENGTH_LONG).show()
+                if (ok) {
+                    prefs.setRasterActiveId(null)
+                    // 壁纸基准随关闭一起清 —— 下次应用时重记（与空间同语义）。
+                    prefs.setRasterWallpaperFp("")
+                    activeId = ""
+                    serviceTargetId = ""
+                    Toast.makeText(ctx, "已恢复到系统默认壁纸", Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(ctx, "停用光栅壁纸服务失败，请重试", Toast.LENGTH_LONG).show()
+                }
             }
             return
         }
@@ -519,6 +575,66 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
         // 清 activeId + 清基准 + 推属性，SystemUI 轮询到 active=0 自己拆层。
         RasterControl.disable(ctx, "光栅壁纸已关闭")
         activeId = ""
+    }
+
+    /** 编辑已应用的组合点击 ✓ 保存后，按当前挂载模式立即热刷新。 */
+    fun hotRefreshSavedGroup(
+        savedId: String,
+        deleted: Boolean,
+        expectedSeq: Long = RasterApplySeq.next(),
+    ) {
+        if (RasterApplySeq.current() != expectedSeq) return
+        if (savedId != inUseId || inUseId.isEmpty()) return
+        if (deleted) {
+            clearActive()
+            return
+        }
+        val saved = RasterStore.load(java.io.File(RasterStore.root(ctx), savedId))
+        if (saved == null) {
+            clearActive()
+            return
+        }
+        val video = saved.video
+        if (video != null && !KeyframeOptimizer.isPlayable(saved, video)) {
+            AppToast.show(ctx, "正在优化视频性能，完成后自动刷新", long = true)
+            KeyframeOptimizer.ensure(ctx, saved, video) { ok, why ->
+                if (RasterApplySeq.current() != expectedSeq) return@ensure
+                if (savedId != inUseId) return@ensure
+                if (ok) {
+                    hotRefreshSavedGroup(savedId, deleted = false, expectedSeq = expectedSeq)
+                } else {
+                    AppToast.show(ctx, "视频性能优化失败，无法刷新", long = true)
+                    RunLog.append(
+                        ctx,
+                        "光栅壁纸 · 视频性能优化",
+                        listOf("组 ${saved.id}，视频 $video", "热刷新前优化失败：$why"),
+                        ok = false,
+                    )
+                }
+            }
+            return
+        }
+        val liveRunning = SpatialServiceMode.isRunning(ctx, RasterWallpaperService::class.java)
+        serviceRunning = liveRunning
+        if (prefs.rasterMountMode == RASTER_MOUNT_SERVICE && liveRunning) {
+            val written = RasterServiceTarget.write(
+                ctx, saved.id, prefs.rasterMaxAngle, prefs.rasterTransition, prefs.rasterSettle,
+                saved.mirror, bumpContent = true,
+            )
+            Toast.makeText(
+                ctx,
+                if (written) "光栅组合已更新并生效" else "更新光栅壁纸配置失败",
+                Toast.LENGTH_SHORT,
+            ).show()
+        } else if (prefs.rasterMountMode != RASTER_MOUNT_SERVICE && activeId == saved.id) {
+            RasterFlag.push(
+                true, saved.id, prefs.rasterScope, prefs.rasterLockDepth,
+                prefs.rasterMaxAngle, prefs.rasterTransition, prefs.rasterSettle,
+                saved.mirror,
+                ver = System.currentTimeMillis().toString(),
+            )
+            Toast.makeText(ctx, "光栅组合已更新并生效", Toast.LENGTH_SHORT).show()
+        }
     }
 
     /**
@@ -529,6 +645,7 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
      * 切回 LSPosed **不自动恢复** —— 与空间壁纸一致：用户要重新点一次「应用」。
      */
     fun commitMountMode(next: Int) {
+        RasterApplySeq.invalidate()
         mountMode = next
         prefs.setRasterMountMode(next)
         if (next == RASTER_MOUNT_SERVICE && activeId.isNotEmpty()) {
@@ -663,16 +780,9 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
                 screen = screen,
                 onFocus = { focused = it },
                 onNew = { openSheet(null) },
-                // **正在应用的那一组不能编辑**（用户 2026-11-04）：浮页里能移除图 / 重排 /
-                // 换主体，改完正在渲染的那份就读不到图或对不上号。其余组照常编辑。
                 onClick = { item ->
                     val g = groups.firstOrNull { it.id == item.id }
-                    when {
-                        g == null -> Unit
-                        g.id == inUseId ->
-                            Toast.makeText(ctx, "正在应用的组合无法编辑", Toast.LENGTH_SHORT).show()
-                        else -> openSheet(g)
-                    }
+                    if (g != null) openSheet(g)
                 },
                 // 生效中**只拦正在渲染的那一组**：删了它壁纸进程会读不到图
                 //（服务模式直接黑屏、hook 模式空帧）。其余组照删（用户 2026-11-04 纠正）。
@@ -710,13 +820,15 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             val isActive = selected != null && selected.id == inUseId
             val serviceMode = mountMode == RASTER_MOUNT_SERVICE
-            // 「取消 / 恢复」这类**次要动作**的配色判据：服务模式看的是"服务真在跑"，
-            // 不能只看 id 指针 —— 用户可能从系统壁纸页把壁纸换回去了。
-            val secondary = if (serviceMode) serviceRunning else isActive
+            // 服务模式运行中：居中卡片 == 正在运行卡片 → 「恢复默认」；切到其他卡片 → 「应用」（热切换不跳系统页）。
+            val secondary = isActive
             val label = when {
                 selected == null -> "新组合"
-                serviceMode -> if (serviceRunning) "恢复默认" else "跳转系统页"
-                // 「正在使用」改成可点的「取消应用」（用户 2026-11-03）。
+                serviceMode -> when {
+                    !serviceRunning -> "跳转系统页"
+                    isActive -> "恢复默认"
+                    else -> "应用"
+                }
                 isActive -> "取消应用"
                 else -> "应用"
             }
@@ -743,10 +855,11 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
                     val g = selected
                     when {
                         g == null -> openSheet(null)
-                        // 服务模式：运行中 = 恢复默认；未运行 = 拿当前这组去跳转系统页。
-                        // ⚠️ 不能复用下面的 `g.id == activeId` 早退 —— 服务模式下 id 指针
-                        // 可能还指着旧组（用户从系统页换过壁纸），那会变成"点了没反应"。
-                        serviceMode -> if (serviceRunning) clearActive() else applyGroup(g)
+                        serviceMode -> when {
+                            !serviceRunning -> applyGroup(g)
+                            isActive -> clearActive()
+                            else -> hotSwitchServiceGroup(g)
+                        }
                         g.id == activeId -> clearActive()
                         else -> applyGroup(g)
                     }
@@ -858,11 +971,13 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
                 title = "停顿时就近归位",
                 checked = settle,
                 onCheckedChange = { on ->
+                    val prev = settle
                     settle = on
-                    prefs.setRasterSettle(on)
-                    // 2026-11-07：纯渲染参数 ⇒ **立即生效**，不再弹「下一次替换」。
-                    // 渲染侧热更新后会立刻硬切归位一次（用户明确：此时画面在模块，硬切也行）。
-                    pushRealtime(transitionChoice, on)
+                    if (pushRealtime(transitionChoice, on)) {
+                        prefs.setRasterSettle(on)
+                    } else {
+                        settle = prev
+                    }
                 },
             )
             // 「过渡效果」（2026-11-06 用户要求，位置夹在「就近归位」和「最大幅度角度」中间）：
@@ -873,11 +988,13 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
                 options = RASTER_TRANSITION_LABELS,
                 selectedIndex = transitionChoice.coerceIn(0, RASTER_TRANSITION_LABELS.lastIndex),
                 onSelect = { index ->
+                    val prev = transitionChoice
                     transitionChoice = index
-                    prefs.setRasterTransition(index)
-                    // 2026-11-07：纯渲染参数 ⇒ **立即生效**，不再弹「下一次替换」。
-                    // 渲染侧热更新后会立刻硬切归位一次（用户明确：此时画面在模块，硬切也行）。
-                    pushRealtime(index, settle)
+                    if (pushRealtime(index, settle)) {
+                        prefs.setRasterTransition(index)
+                    } else {
+                        transitionChoice = prev
+                    }
                 },
             )
             // 「最大幅度角度」（2026-11-04 用户要求，排在「锁屏景深」下面）：
@@ -897,7 +1014,22 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
                 ),
                 onValueChange = { maxAngle = it.roundToInt() },
                 onFinished = {
-                    // 拖动过程只改内存；松手才落盘（与视差页的 persist 时机一致）。
+                    val prevAngle = prefs.rasterMaxAngle
+                    // 服务模式正在跑：把新角度写进 target（显式 bumpContent = false，避免触发整组内容重载），
+                    // 校验写入结果，失败则回滚控件并提示。
+                    if (mountMode == RASTER_MOUNT_SERVICE && serviceRunning && serviceTargetId.isNotEmpty()) {
+                        val runningMirror = groups.firstOrNull { it.id == serviceTargetId }?.mirror ?: true
+                        val written = RasterServiceTarget.write(
+                            ctx, serviceTargetId, maxAngle, transitionChoice, settle, runningMirror,
+                            bumpContent = false,
+                        )
+                        if (!written) {
+                            maxAngle = prevAngle
+                            Toast.makeText(ctx, "保存最大幅度角度失败，请重试", Toast.LENGTH_SHORT).show()
+                            return@ParallaxSliderRow
+                        }
+                    }
+                    // 拖动过程只改内存；松手且落盘校验通过后才持久化 prefs。
                     prefs.setRasterMaxAngle(maxAngle)
                     // 2026-11-07 用户定：角度**维持「下一次生效」**——实时改会让
                     // `t = pan / panMaxRad` 当场跳图，这个副作用不要。判据换成真实运行态。
@@ -907,17 +1039,6 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
                             "应用范围将在下一次替换时生效",
                             Toast.LENGTH_SHORT,
                         ).show()
-                    }
-                    // 服务模式正在跑：把新角度写进 target —— 壁纸进程**下次可见**时重读。
-                    // ⚠️ 重写 target 会触发 FileObserver，但实时通道只比 transition/settle，
-                    //    值没变就不会归位、也不会把 panDeg 应用上去。
-                    if (serviceRunning && serviceTargetId.isNotEmpty()) {
-                        // 角度与「左右镜像展示」一起重写：target 是整份配置快照，不能只写角度
-                        // 把 mirror 冲成默认值。
-                        val runningMirror = groups.firstOrNull { it.id == serviceTargetId }?.mirror ?: true
-                        RasterServiceTarget.write(
-                            ctx, serviceTargetId, maxAngle, transitionChoice, settle, runningMirror,
-                        )
                     }
                 },
             )
@@ -950,10 +1071,10 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     RasterGroupSheet(
         show = sheetOpen,
         group = editing,
+        onSaved = { savedId, deleted ->
+            hotRefreshSavedGroup(savedId, deleted)
+        },
         onDismiss = {
-            // 关闭浮页（2026-11-13）：
-            // * **编辑**（editing != null）⇒ reload **保持当前列表顺序**，列表不重排、视野不动；
-            // * **新建**（editing == null）⇒ 仍用持久化 order，新组出现在第一位。
             keepOrderOnReload = editing != null
             sheetOpen = false
             editing = null
@@ -986,11 +1107,14 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
         onConfirm = {
             showClearAll = false
             scope.launch {
+                RasterApplySeq.invalidate()
                 // **先停再删**：服务模式运行中，壁纸进程还在读 `files/raster/<id>`，
                 // 直接删会让它读到空目录 → 黑屏。与空间壁纸页「清除所有空间壁纸及缓存」同一条承诺。
                 if (serviceRunning) {
                     withContext(Dispatchers.IO) {
-                        SpatialServiceMode.disable(ctx) { RasterServiceTarget.clear(it) }
+                        SpatialServiceMode.disable(ctx, RasterWallpaperService::class.java) {
+                            RasterServiceTarget.clear(it)
+                        }
                     }
                     serviceRunning = SpatialServiceMode.isRunning(ctx, RasterWallpaperService::class.java)
                 }
@@ -1025,23 +1149,6 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
         summary = "作为系统壁纸服务加载时，光栅壁纸锁屏景深不可用，锁屏时钟不支持柔光玻璃效果，" +
             "生效范围请在点击“跳转系统页”后在系统壁纸服务页进行选择。" +
             "如需关闭，请在锁屏编辑自行更换壁纸或点击“恢复默认”。",
-    )
-
-    // 功能冲突弹窗（常驻组合树、用 show 控制 —— 条件包裹会让退出动画播不出来）。
-    // 「关闭」只关对方、**不继续**本次应用；要再点一次「应用」才生效（与空间 / 视差页同语义）。
-    FeatureConflictDialog(
-        show = showConflict,
-        summary = conflictOther?.let { WallpaperConflict.summary(it, WallpaperChain.RASTER) } ?: "",
-        onDismissRequest = {
-            showConflict = false
-            conflictOther = null
-        },
-        onConfirmClose = {
-            val other = conflictOther
-            showConflict = false
-            conflictOther = null
-            if (other != null) scope.launch { WallpaperConflict.disable(ctx, state, other) }
-        },
     )
 }
 

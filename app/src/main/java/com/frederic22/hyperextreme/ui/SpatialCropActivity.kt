@@ -94,8 +94,11 @@ import java.io.File
  */
 internal class SpatialCropActivity : ComponentActivity() {
 
+    private var savedKey: String? = null
+
     companion object {
         private const val EXTRA_KEY = "key"
+        internal const val EXTRA_SAVED_KEY = "saved_key"
 
         fun intent(ctx: Context, key: String): Intent =
             Intent(ctx, SpatialCropActivity::class.java).putExtra(EXTRA_KEY, key)
@@ -111,17 +114,22 @@ internal class SpatialCropActivity : ComponentActivity() {
             val themeMode = remember { ThemeMode.of(prefs.themeMode) }
             val controller = rememberThemeController(themeMode, remember { prefs.monetColor })
             MiuixTheme(controller = controller, textStyles = HyperTextStyles) {
-                CropScreen(key = key, onClose = { finish() })
+                CropScreen(
+                    key = key,
+                    onSaved = { savedKey = it },
+                    onClose = { finish() },
+                )
             }
         }
     }
 
     /**
      * 无论「确认」还是返回键退出，都回报 OK —— 空间页那边只拿它当「回来重扫一次」的信号，
-     * 真正的落盘只在「确认」里发生，所以这里不会造成误保存。
+     * 仅当点 ✓ 落盘成功时附带 [EXTRA_SAVED_KEY]，供空间页对正在应用的图执行即时热刷新。
      */
     override fun finish() {
-        runCatching { setResult(RESULT_OK) }
+        val data = savedKey?.let { Intent().putExtra(EXTRA_SAVED_KEY, it) }
+        runCatching { setResult(RESULT_OK, data) }
         super.finish()
     }
 
@@ -178,7 +186,11 @@ private const val CROP_AGSL = """
 private val RESET_BUTTON_WIDTH = 150.dp
 
 @Composable
-private fun CropScreen(key: String, onClose: () -> Unit) {
+private fun CropScreen(
+    key: String,
+    onSaved: (String) -> Unit,
+    onClose: () -> Unit,
+) {
     val ctx = LocalContext.current
     val haptic = rememberClickHaptic()
     val scope = rememberCoroutineScope()
@@ -323,11 +335,11 @@ private fun CropScreen(key: String, onClose: () -> Unit) {
                 val ok = withContext(Dispatchers.IO) {
                     SpatialCrop.write(ctx, key, crop)
                 }
+                if (ok) {
+                    onSaved(key)
+                }
                 android.widget.Toast.makeText(
                     ctx,
-                    // 正在应用的那张本来就点不进来（页面层拦掉了），
-                    // 能改的都是"下一次应用才生效"的卡 —— 不需要再解释生效时机
-                    //（2026-11-05 用户要求）。
                     if (ok) "显示区域已保存" else "保存失败",
                     android.widget.Toast.LENGTH_SHORT,
                 ).show()

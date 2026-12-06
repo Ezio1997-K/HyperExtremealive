@@ -680,16 +680,17 @@ internal object AliveDynamicRenderer {
             HookRuntime.log("$TAG 音乐锁屏让路中静默进入 AOD（$reason，lockAlpha=0，保留桌面帧）")
             return
         }
+        val skipIntro = com.frederic22.hyperextreme.hook.screenoff.ScreenOffBridge.shouldSkipDynamicAodIntro()
         syncSceneVisibility()
         scene?.let { s ->
-            s.change(0, animate = true)
+            s.change(0, animate = !skipIntro)
             s.advance(System.nanoTime(), continuous = false)
         }
         applyAlphaBoth(1f, 1f)
         dirty = true
         drawMounts(both = true)
         scheduleFrame()
-        HookRuntime.log("$TAG 进入 AOD（$reason）")
+        HookRuntime.log("$TAG 进入 AOD（$reason${if (skipIntro) "，跳过入场直达稳态" else ""}）")
     }
 
     private fun transitionTo(next: Int, animate: Boolean, reason: String) {

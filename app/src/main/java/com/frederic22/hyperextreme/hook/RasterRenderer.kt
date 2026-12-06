@@ -166,6 +166,9 @@ internal object RasterRenderer {
 
     internal fun currentKey(): String? = runningKey
 
+    /** 热重载期间暂留的旧可见层（仅在新首帧挂载成功或明确停用时移除，避免热重载失败误删旧层露底）。 */
+    private var deferredReloadScs: List<android.view.SurfaceControl> = emptyList()
+
     /** 由轮询线程调用；已经在跑同一个组同一档就直接返回。 */
     fun start(ctx: Context, key: String, scope: Int) {
         val h = ensureHandler()
@@ -174,6 +177,13 @@ internal object RasterRenderer {
             if (runningKey == key && runningScope == scope) return@post
             if (runningKey != null) stopInternal("重建")
             runCatching { startInternal(app, key, scope) }
+                .onSuccess {
+                    if (deferredReloadScs.isNotEmpty()) {
+                        val toRemove = deferredReloadScs
+                        deferredReloadScs = emptyList()
+                        removeSurfaceControls(toRemove)
+                    }
+                }
                 .onFailure {
                     HookRuntime.log("RASTER 启动失败：${it.javaClass.simpleName}: ${it.message}")
                     runCatching { stopInternal("启动失败") }
@@ -181,8 +191,51 @@ internal object RasterRenderer {
         }
     }
 
+    /**
+     * 同 key 内容热重载：保留旧 `SurfaceControl` 可见直到新首帧挂载就绪后再一次性移除旧层；
+     * 若新内容启动抛错，仅回收半成品新层并继续保留原可见旧层（绝不在 `finally` 误删）。
+     */
+    fun reload(ctx: Context, key: String, scope: Int) {
+        val h = ensureHandler()
+        val app = ctx.applicationContext
+        h.post {
+            val preservedOldScs = deferredReloadScs + mounts.map { it.sc }
+            deferredReloadScs = preservedOldScs
+            if (runningKey != null) stopInternal("内容热重载", removeMounts = false)
+            try {
+                startInternal(app, key, scope)
+                val toRemove = deferredReloadScs
+                deferredReloadScs = emptyList()
+                removeSurfaceControls(toRemove)
+            } catch (t: Throwable) {
+                HookRuntime.log("RASTER 热重载失败（保留旧可见层）：${t.javaClass.simpleName}: ${t.message}")
+                runCatching { stopInternal("热重载失败", removeMounts = true) }
+            }
+        }
+    }
+
+    private fun removeSurfaceControls(scs: List<android.view.SurfaceControl>) {
+        if (scs.isEmpty()) return
+        runCatching {
+            val txClass = Class.forName(
+                "android.view.SurfaceControl\$Transaction", false, javaClass.classLoader,
+            )
+            val tx = txClass.getConstructor().newInstance()
+            val remove = txClass.getMethod("remove", android.view.SurfaceControl::class.java)
+            for (sc in scs) remove.invoke(tx, sc)
+            txClass.getMethod("apply").invoke(tx)
+        }
+    }
+
     fun stop() {
-        handler?.post { stopInternal("关闭") }
+        handler?.post {
+            stopInternal("关闭")
+            if (deferredReloadScs.isNotEmpty()) {
+                val toRemove = deferredReloadScs
+                deferredReloadScs = emptyList()
+                removeSurfaceControls(toRemove)
+            }
+        }
     }
 
     private fun ensureHandler(): Handler {
@@ -990,7 +1043,7 @@ internal object RasterRenderer {
 
     // ───────────────────────────── 停止 ─────────────────────────────
 
-    private fun stopInternal(reason: String) {
+    private fun stopInternal(reason: String, removeMounts: Boolean = true) {
         val had = runningKey != null
         runningKey = null
         runningScope = -1
@@ -1009,16 +1062,8 @@ internal object RasterRenderer {
         musicFadeTick?.let { handler?.removeCallbacks(it) }
         musicFadeTick = null
 
-        runCatching {
-            if (mounts.isNotEmpty()) {
-                val txClass = Class.forName(
-                    "android.view.SurfaceControl\$Transaction", false, javaClass.classLoader,
-                )
-                val tx = txClass.getConstructor().newInstance()
-                val remove = txClass.getMethod("remove", android.view.SurfaceControl::class.java)
-                for (m in mounts) remove.invoke(tx, m.sc)
-                txClass.getMethod("apply").invoke(tx)
-            }
+        if (removeMounts) {
+            removeSurfaceControls(mounts.map { it.sc })
         }
         // GL 资源必须在**上下文还活着**时删；`eglTerminate` 之后 GL 已经没了。
         runCatching {

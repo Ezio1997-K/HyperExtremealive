@@ -27,6 +27,7 @@ import android.view.Surface
 import com.frederic22.hyperextreme.BuildConfig
 import com.frederic22.hyperextreme.data.InfinityFlag
 import com.frederic22.hyperextreme.data.InfinityStyleSpec
+import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.hook.Coexist
 import com.frederic22.hyperextreme.hook.HookRuntime
 import com.frederic22.hyperextreme.hook.KeyguardContentGate
@@ -104,6 +105,8 @@ internal object InfinityRenderer {
     private var darkMode = false
     private var gestureEnabled = true
     private var gyroEnabled = true
+    private var starCount = MaskPrefs.INFINITY_STAR_DEFAULT
+    private var s8Enhanced = true
 
     /** 锁屏 / 桌面两份 Surface 的实际 alpha（与 AliveRenderer 同构，供 MC 150ms 平滑淡出/淡入与门控使用）。 */
     private var currentLockAlpha = 1f
@@ -145,6 +148,8 @@ internal object InfinityRenderer {
         gesture: Boolean,
         gyro: Boolean,
         aodBrightness: Float = 0f,
+        starCount: Int = MaskPrefs.INFINITY_STAR_DEFAULT,
+        s8Enhanced: Boolean = true,
     ) {
         if (!InfinityStyleSpec.supports(variant)) {
             HookRuntime.log("$TAG 不支持的样式编号：$variant")
@@ -153,14 +158,14 @@ internal object InfinityRenderer {
         val h = ensureHandler()
         h.post {
             if (runningVariant == variant && scene != null) {
-                applyOptionsInternal(dark, gesture, gyro, aodBrightness)
+                applyOptionsInternal(dark, gesture, gyro, aodBrightness, starCount, s8Enhanced)
                 return@post
             }
             if (runningVariant > 0 || scene != null || display != null || mounts.isNotEmpty()) {
                 stopInternal("切换样式 $runningVariant → $variant")
             }
             runCatching {
-                startInternal(ctx, variant, dark, gesture, gyro, aodBrightness)
+                startInternal(ctx, variant, dark, gesture, gyro, aodBrightness, starCount, s8Enhanced)
             }.onFailure {
                 HookRuntime.log("$TAG 启动失败（variant=$variant）：${it.javaClass.simpleName}: ${it.message}")
                 stopInternal("启动失败")
@@ -168,10 +173,17 @@ internal object InfinityRenderer {
         }
     }
 
-    fun applyOptions(dark: Boolean, gesture: Boolean, gyro: Boolean, aodBrightness: Float = 0f) {
+    fun applyOptions(
+        dark: Boolean,
+        gesture: Boolean,
+        gyro: Boolean,
+        aodBrightness: Float = 0f,
+        starCount: Int = MaskPrefs.INFINITY_STAR_DEFAULT,
+        s8Enhanced: Boolean = true,
+    ) {
         handler?.post {
             if (runningVariant <= 0) return@post
-            applyOptionsInternal(dark, gesture, gyro, aodBrightness)
+            applyOptionsInternal(dark, gesture, gyro, aodBrightness, starCount, s8Enhanced)
         }
     }
 
@@ -194,6 +206,8 @@ internal object InfinityRenderer {
         gesture: Boolean,
         gyro: Boolean,
         aodBrightness: Float,
+        starCount: Int,
+        s8Enhanced: Boolean,
     ) {
         val t0 = SystemClock.elapsedRealtime()
         appCtx = ctx.applicationContext ?: ctx
@@ -206,6 +220,8 @@ internal object InfinityRenderer {
         darkMode = dark
         gestureEnabled = gesture
         gyroEnabled = gyro
+        this.starCount = MaskPrefs.normalizeInfinityStarCount(starCount)
+        this.s8Enhanced = s8Enhanced
         aodBrightnessConfig = if (aodBrightness > 0.01f) aodBrightness else 0f
         mountAttached = false
         aodActive = false
@@ -343,15 +359,27 @@ internal object InfinityRenderer {
         context = ctx
     }
 
-    private fun applyOptionsInternal(dark: Boolean, gesture: Boolean, gyro: Boolean, aodBrightness: Float) {
+    private fun applyOptionsInternal(
+        dark: Boolean,
+        gesture: Boolean,
+        gyro: Boolean,
+        aodBrightness: Float,
+        nextStarCountRaw: Int,
+        nextS8Enhanced: Boolean,
+    ) {
         val nextBright = if (aodBrightness > 0.01f) aodBrightness else 0f
+        val nextStars = MaskPrefs.normalizeInfinityStarCount(nextStarCountRaw)
         val changed = dark != darkMode ||
             gesture != gestureEnabled ||
             gyro != gyroEnabled ||
+            nextStars != starCount ||
+            nextS8Enhanced != s8Enhanced ||
             kotlin.math.abs(nextBright - aodBrightnessConfig) > 0.005f
         darkMode = dark
         gestureEnabled = gesture
         gyroEnabled = gyro
+        starCount = nextStars
+        s8Enhanced = nextS8Enhanced
         aodBrightnessConfig = nextBright
         if (sceneMode == 0 && nextBright > 0.01f && enteredAodAtMs == 0L) {
             enteredAodAtMs = SystemClock.elapsedRealtime() - AOD_BOOST_DELAY_MS - AOD_RAMP_MS
@@ -364,7 +392,7 @@ internal object InfinityRenderer {
             drawMounts(both = true)
             scheduleFrame()
             HookRuntime.log(
-                "$TAG 实时更新参数：dark=$dark gesture=$gesture gyro=$gyro aodBright=${"%.2f".format(nextBright)}",
+                "$TAG 实时更新参数：dark=$dark gesture=$gesture gyro=$gyro aodBright=${"%.2f".format(nextBright)} stars=$nextStars s8Enh=$nextS8Enhanced",
             )
         }
     }
@@ -623,15 +651,16 @@ internal object InfinityRenderer {
             HookRuntime.log("$TAG 音乐锁屏让路中静默进入 AOD（$reason，lockAlpha=0，保留桌面帧）")
             return
         }
+        val skipIntro = com.frederic22.hyperextreme.hook.screenoff.ScreenOffBridge.shouldSkipDynamicAodIntro()
         motion?.let { m ->
-            m.change(0, animate = true)
+            m.change(0, animate = !skipIntro)
             m.advance(System.nanoTime())
         }
         applyAlphaBoth(1f, 1f)
         dirty = true
         drawMounts(both = true)
         scheduleFrame()
-        HookRuntime.log("$TAG 进入 AOD（$reason）")
+        HookRuntime.log("$TAG 进入 AOD（$reason${if (skipIntro) "，跳过入场直达稳态" else ""}）")
     }
 
     private fun transitionTo(next: Int, animate: Boolean, reason: String) {
@@ -803,7 +832,7 @@ internal object InfinityRenderer {
                 swapErr++
                 continue
             }
-            sc.render(m, darkMode)
+            sc.render(m, darkMode, starCount, s8Enhanced)
             if (applyExposure) {
                 aodExposure.apply(aodExposureFactor, screenW, screenH)
             }

@@ -73,6 +73,12 @@ object RasterFlag {
     /** 渲染器是否**真的**在跑（1 = 已挂上并出过帧）。排查「点了应用但没反应」用。 */
     const val PROP_RENDERING = "debug.hyperextreme.raster_rendering"
 
+    /**
+     * 内容版本号：允许编辑正在应用的光栅组合时，同 id 改图 / 改序 / 改镜像 / 改景深 / 改视频
+     * 靠此属性通知 SystemUI 轮询立即重建渲染器。
+     */
+    const val PROP_VER = "debug.hyperextreme.raster_ver"
+
     /** 异步写属性；root 不可用时静默失败（界面状态仍然正确，只是不生效）。 */
     fun push(
         active: Boolean,
@@ -84,7 +90,14 @@ object RasterFlag {
         settle: Boolean = true,
         /** 「左右镜像展示」（2026-11-13，组级）：默认开 = 加这个选项之前的行为。 */
         mirror: Boolean = true,
+        /** 内容版本号：非 null 或关闭时写入；实时调参传 null 保持原值，避免无谓重建渲染器。 */
+        ver: String? = null,
     ) {
+        val verPart = when {
+            !active -> "; setprop $PROP_VER \"\""
+            ver != null -> "; setprop $PROP_VER $ver"
+            else -> ""
+        }
         val script = "setprop $PROP_ACTIVE ${if (active) 1 else 0}; " +
             "setprop $PROP_KEY ${key.orEmpty()}; " +
             "setprop $PROP_SCOPE $scope; " +
@@ -92,7 +105,7 @@ object RasterFlag {
             "setprop $PROP_PAN_DEG $panDeg; " +
             "setprop $PROP_TRANSITION ${transition.coerceIn(0, MaskPrefs.RASTER_TRANSITION_MAX)}; " +
             "setprop $PROP_SETTLE ${if (settle) 1 else 0}; " +
-            "setprop $PROP_MIRROR ${if (mirror) 1 else 0}"
+            "setprop $PROP_MIRROR ${if (mirror) 1 else 0}$verPart"
         Thread {
             val r = runCatching { RootShell.run(script) }.getOrNull()
             if (r == null || !r.ok) {

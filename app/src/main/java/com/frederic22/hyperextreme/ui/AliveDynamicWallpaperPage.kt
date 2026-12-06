@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import com.frederic22.hyperextreme.data.AliveDynamicControl
 import com.frederic22.hyperextreme.data.AliveDynamicFlag
 import com.frederic22.hyperextreme.data.AliveDynamicStyleSpec
+import com.frederic22.hyperextreme.data.AodGuard
 import com.frederic22.hyperextreme.data.AodState
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.WallpaperProc
@@ -103,9 +104,8 @@ internal fun AliveDynamicWallpaperDetail(state: MaskUiState) {
     // 三级详情浮页（常驻组合树以保留 Miuix 玻璃退出动画）
     var sheetOpen by remember { mutableStateOf(false) }
     var viewingFamily by remember { mutableStateOf<AliveDynamicStyleSpec.Family?>(null) }
+    var sheetCommitToken by remember { mutableIntStateOf(0) }
 
-    var showConflict by remember { mutableStateOf(false) }
-    var conflictOther by remember { mutableStateOf<RunningWallpaper?>(null) }
     var showAodWarn by remember { mutableStateOf(false) }
 
     // 外部关闭回灌（AOD 关闭 / 壁纸进程重启 / 换壁纸指纹变化自动关闭）
@@ -158,19 +158,33 @@ internal fun AliveDynamicWallpaperDetail(state: MaskUiState) {
         selectedByFamily = selectedByFamily + (entry.family to entry.variant)
     }
 
-    fun applyNow(entry: AliveDynamicStyleSpec.Entry) {
+    fun applyNow(
+        entry: AliveDynamicStyleSpec.Entry,
+        nextDark: Boolean = darkMode,
+        nextKeepLock: Boolean = keepLock,
+        nextContinuous: Boolean = continuous,
+    ) {
         haptic()
+        // 非兼容模式下自动关闭熄屏特效并同步 SystemUI；开启「兼容动态壁纸」时保留共存并刷新电源键门控属性
+        com.frederic22.hyperextreme.screenoff.ScreenOffPrefs.disableIfEnabledUnlessCompat(ctx)
+        darkMode = nextDark
+        keepLock = nextKeepLock
+        continuous = nextContinuous
+        prefs.setAdynDark(nextDark)
+        prefs.setAdynKeepLock(nextKeepLock)
+        prefs.setAdynContinuous(nextContinuous)
         selectVariant(entry.variant)
         prefs.setAdynActiveVariant(entry.variant)
         activeVariant = entry.variant
         AliveDynamicFlag.push(
             active = true,
             variant = entry.variant,
-            dark = darkMode,
-            keepLock = keepLock,
-            continuous = continuous,
+            dark = nextDark,
+            keepLock = nextKeepLock,
+            continuous = nextContinuous,
             aodBrightness = effectiveAodBright(),
         )
+        sheetCommitToken++
         val app = ctx.applicationContext ?: ctx
         Thread {
             runCatching {
@@ -181,19 +195,27 @@ internal fun AliveDynamicWallpaperDetail(state: MaskUiState) {
         Toast.makeText(ctx, "${entry.title} 已生效", Toast.LENGTH_LONG).show()
     }
 
-    fun apply(entry: AliveDynamicStyleSpec.Entry) {
+    fun apply(
+        entry: AliveDynamicStyleSpec.Entry,
+        nextDark: Boolean = darkMode,
+        nextKeepLock: Boolean = keepLock,
+        nextContinuous: Boolean = continuous,
+    ) {
         if (!state.requireActivated()) return
-        if (!AodState.enabled(ctx)) {
-            showAodWarn = true
-            return
+        scope.launch {
+            val aod = withContext(Dispatchers.IO) { AodGuard.ensureAodEnabled(ctx) }
+            if (!aod.enabled) {
+                showAodWarn = true
+                return@launch
+            }
+            if (aod.autoRestored) {
+                Toast.makeText(ctx, "已自动恢复息屏显示（AOD）", Toast.LENGTH_SHORT).show()
+            }
+            if (!WallpaperConflict.disableAllOthers(ctx, state, WallpaperChain.ALIVE_DYNAMIC)) return@launch
+            WallpaperProc.applyWhenReady(ctx) {
+                applyNow(entry, nextDark, nextKeepLock, nextContinuous)
+            }
         }
-        val other = WallpaperConflict.running(ctx, state, WallpaperChain.ALIVE_DYNAMIC)
-        if (other != null) {
-            conflictOther = other
-            showConflict = true
-            return
-        }
-        WallpaperProc.applyWhenReady(ctx) { applyNow(entry) }
     }
 
     fun clearActive() {
@@ -352,54 +374,49 @@ internal fun AliveDynamicWallpaperDetail(state: MaskUiState) {
         show = sheetOpen,
         family = detailFamily,
         entry = detailEntry,
-        coverFile = detailEntry?.let { covers[it.variant] },
-        isActive = detailEntry != null && detailEntry.variant == activeVariant,
+        covers = covers,
+        activeVariant = activeVariant,
         darkMode = darkMode,
         keepLock = keepLock,
         continuous = continuous,
-        onSelectVariant = { variant ->
-            selectVariant(variant)
-        },
-        onDarkChange = { on ->
-            darkMode = on
-            prefs.setAdynDark(on)
-            pushLiveOptions()
-        },
-        onKeepLockChange = { on ->
-            keepLock = on
-            prefs.setAdynKeepLock(on)
-            pushLiveOptions()
-        },
-        onContinuousChange = { on ->
-            continuous = on
-            prefs.setAdynContinuous(on)
-            pushLiveOptions()
-        },
-        onToggleApply = {
-            val target = detailEntry ?: return@AliveDynamicDetailSheet
-            if (target.variant == activeVariant) {
-                clearActive()
+        commitToken = sheetCommitToken,
+        onApplyDraft = { target, nextDark, nextKeepLock, nextContinuous ->
+            if (target.variant == activeVariant && activeVariant > 0) {
+                haptic()
+                scope.launch {
+                    val aod = withContext(Dispatchers.IO) { AodGuard.ensureAodEnabled(ctx) }
+                    if (!aod.enabled) {
+                        showAodWarn = true
+                        return@launch
+                    }
+                    if (aod.autoRestored) {
+                        Toast.makeText(ctx, "已自动恢复息屏显示（AOD）", Toast.LENGTH_SHORT).show()
+                    }
+                    com.frederic22.hyperextreme.screenoff.ScreenOffPrefs.disableIfEnabledUnlessCompat(ctx)
+                    darkMode = nextDark
+                    keepLock = nextKeepLock
+                    continuous = nextContinuous
+                    prefs.setAdynDark(nextDark)
+                    prefs.setAdynKeepLock(nextKeepLock)
+                    prefs.setAdynContinuous(nextContinuous)
+                    AliveDynamicFlag.push(
+                        active = true,
+                        variant = activeVariant,
+                        dark = nextDark,
+                        keepLock = nextKeepLock,
+                        continuous = nextContinuous,
+                        aodBrightness = effectiveAodBright(),
+                    )
+                    sheetCommitToken++
+                    Toast.makeText(ctx, "参数已更新并生效", Toast.LENGTH_SHORT).show()
+                }
             } else {
-                apply(target)
+                apply(target, nextDark, nextKeepLock, nextContinuous)
             }
         },
+        onCancelApply = { clearActive() },
         onDismiss = {
             sheetOpen = false
-        },
-    )
-
-    FeatureConflictDialog(
-        show = showConflict,
-        summary = conflictOther?.let { WallpaperConflict.summary(it, WallpaperChain.ALIVE_DYNAMIC) } ?: "",
-        onDismissRequest = {
-            showConflict = false
-            conflictOther = null
-        },
-        onConfirmClose = {
-            val other = conflictOther
-            showConflict = false
-            conflictOther = null
-            if (other != null) scope.launch { WallpaperConflict.disable(ctx, state, other) }
         },
     )
 

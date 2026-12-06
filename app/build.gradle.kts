@@ -95,6 +95,10 @@ android {
         compose = true
     }
 
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
+
     androidResources {
         // .rgbz 内部已是 zlib 压缩流，.mp4 需要 AssetManager.openFd 零拷贝直喂 MediaExtractor
         noCompress += listOf("rgbz", "mp4")
@@ -122,6 +126,9 @@ kotlin {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.17")
+
     // libxposed API 102（由 io.github.libxposed:api:102.0.0 的 AAR 解出的 classes.jar）。
     // 只参与编译，运行时由框架提供，绝不打包进 APK。
     compileOnly(files("libs/libxposed-api-102.jar"))

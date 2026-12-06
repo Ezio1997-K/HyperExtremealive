@@ -219,6 +219,7 @@ internal fun AliveGroupSheet(
      * 那样标题永远是「编辑」（2026-11-08 用户指出）。
      */
     isNew: Boolean = false,
+    onSaved: (AliveItem) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -544,13 +545,16 @@ internal fun AliveGroupSheet(
             "finish: isNew=$isNew id=${g?.id} style=${g?.style} lock=${g?.lock?.name} " +
                 "desk=${g?.desktop?.name} isEmpty=${g?.isEmpty} followLock=${g?.followLock}",
         )
-        draft?.commit()
+        val committed = draft?.commit() ?: g
         // 新建的组排到第一个（与光栅 `RasterGroupSheet.finish` **完全同位置、同条件**）：
         // 顺序持久化在 `aliveGroupOrder`，页面 onDismiss 的 reload 会按它重排。
         // 编辑已有组不动顺序（v1.22.37 用户报过：一编辑就跳到第一个）。
-        if (isNew && g != null && !g.isEmpty) {
+        if (isNew && committed != null && !committed.isEmpty) {
             val p = MaskPrefs(ctx)
-            p.setAliveGroupOrder(listOf(g.id) + p.aliveGroupOrder.filterNot { it == g.id })
+            p.setAliveGroupOrder(listOf(committed.id) + p.aliveGroupOrder.filterNot { it == committed.id })
+        }
+        if (committed != null) {
+            onSaved(committed)
         }
         onDismiss()
     }

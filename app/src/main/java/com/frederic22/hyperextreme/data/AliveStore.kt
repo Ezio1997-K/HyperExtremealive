@@ -79,9 +79,16 @@ internal data class AliveItem(
      * 轮询把它也纳入重启判据。
      */
     val imageVer: String
-        get() = listOfNotNull(lock, desktop, aodSrc, aod, lockSubject, lockMask)
-            .joinToString("|") { it.name }
-            .hashCode().toUInt().toString(16)
+        get() = buildList {
+            lock?.let { add("l:${it.name}:${it.lastModified()}") }
+            desktop?.let { add("d:${it.name}:${it.lastModified()}") }
+            aodSrc?.let { add("as:${it.name}:${it.lastModified()}") }
+            aod?.let { add("a:${it.name}:${it.lastModified()}") }
+            lockSubject?.let { add("ls:${it.name}:${it.lastModified()}") }
+            lockMask?.let { add("lm:${it.name}:${it.lastModified()}") }
+            add("fl:${if (followLock) 1 else 0}")
+            add("afl:${if (aodFollowLock) 1 else 0}")
+        }.joinToString("|").hashCode().toUInt().toString(16)
 
     /** 有锁屏图才谈得上渲染（AOD 层与转场均以它为源）。 */
     val usable: Boolean get() = lock != null
@@ -649,7 +656,7 @@ internal object AliveStore {
          *
          * 顺序不能反 —— 先写 meta 再删，万一删失败也不会让 meta 指向已删文件。
          */
-        fun commit() {
+        fun commit(): AliveItem {
             item = item.copy(
                 aod = promote(item.aod),
                 lockSubject = promote(item.lockSubject),
@@ -672,6 +679,7 @@ internal object AliveStore {
             }
             added.clear()
             removed.clear()
+            return item
         }
 
         private fun keep0(i: AliveItem): String = listOfNotNull(

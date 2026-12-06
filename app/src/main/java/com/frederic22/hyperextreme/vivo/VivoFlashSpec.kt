@@ -14,6 +14,34 @@ object VivoFlashSpec {
     const val FAMILY_LIQUID = 1
     const val FAMILY_FLASH = 3
 
+    /** 生效应用范围（0 = 锁屏 + 桌面，1 = 仅锁屏）。 */
+    const val APPLY_SCOPE_BOTH = 0
+    const val APPLY_SCOPE_LOCK_ONLY = 1
+
+    /** 玻璃纹理样式（与 Alive 对齐：0 = 无，1 = 直纹玻璃，2 = 曲纹玻璃，3 = 磨砂玻璃）。 */
+    const val TEX_STYLE_NONE = 0
+    const val TEX_STYLE_FLUTED = 1
+    const val TEX_STYLE_CURVED = 2
+    const val TEX_STYLE_FROSTED = 3
+
+    /** 玻璃纹理独立作用域（与 Alive 对齐：0 = 仅桌面，1 = 仅锁屏，2 = 全局）。 */
+    const val TEX_SCOPE_DESKTOP = 0
+    const val TEX_SCOPE_LOCK = 1
+    const val TEX_SCOPE_GLOBAL = 2
+
+    val applyScopeLabels: List<String> = listOf("锁屏 + 桌面", "仅锁屏")
+    val texStyleLabels: List<String> = listOf("无", "直纹玻璃", "曲纹玻璃", "磨砂玻璃")
+    val texScopeLabels: List<String> = listOf("仅桌面", "仅锁屏", "全局")
+
+    fun normalizeApplyScope(scope: Int): Int =
+        if (scope == APPLY_SCOPE_LOCK_ONLY) APPLY_SCOPE_LOCK_ONLY else APPLY_SCOPE_BOTH
+
+    fun normalizeTexStyle(style: Int): Int =
+        style.coerceIn(TEX_STYLE_NONE, TEX_STYLE_FROSTED)
+
+    fun normalizeTexScope(scope: Int): Int =
+        scope.coerceIn(TEX_SCOPE_DESKTOP, TEX_SCOPE_GLOBAL)
+
     const val DEFAULT_PRESET_ID = "official_flash_default"
     const val DEFAULT_PATTERN = "d5_pattern_circle"
 
@@ -158,6 +186,9 @@ data class VivoFlashPreset(
     val sensitivity: Int = 0,
     val wallpaperZoom: Boolean = true,
     val aodAnimation: Boolean = true,
+    val applyScope: Int = VivoFlashSpec.APPLY_SCOPE_BOTH,
+    val texStyle: Int = VivoFlashSpec.TEX_STYLE_NONE,
+    val texScope: Int = VivoFlashSpec.TEX_SCOPE_DESKTOP,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
 ) {
@@ -191,6 +222,9 @@ data class VivoServiceTarget(
     val aodAnimation: Boolean = true,
     /** `0f` = 跟随系统原生息屏亮度；`> 0f` = 自定义息屏曝光倍率（0.25..5.0）。 */
     val aodBrightness: Float = 0f,
+    val applyScope: Int = VivoFlashSpec.APPLY_SCOPE_BOTH,
+    val texStyle: Int = VivoFlashSpec.TEX_STYLE_NONE,
+    val texScope: Int = VivoFlashSpec.TEX_SCOPE_DESKTOP,
     val stamp: Long = 0L,
     /** 目标配置代际号（用于亮度更新等局部改写校验，避免覆写已切换的新目标）。 */
     val targetGen: Long = 0L,
@@ -205,7 +239,8 @@ data class VivoServiceTarget(
             photoPath == other.photoPath &&
             subjectPath == other.subjectPath &&
             paintPath == other.paintPath &&
-            liquidAutoMotion == other.liquidAutoMotion
+            liquidAutoMotion == other.liquidAutoMotion &&
+            applyScope == other.applyScope
     }
 
     fun sameCrop(other: VivoServiceTarget?): Boolean {

@@ -49,6 +49,7 @@ import com.frederic22.hyperextreme.spatial.SpatialLayers
 import com.frederic22.hyperextreme.wallpaper.DynamicWallpaperPermission
 import com.frederic22.hyperextreme.wallpaper.SpatialServiceMode
 import com.frederic22.hyperextreme.wallpaper.SpatialServiceTarget
+import com.frederic22.hyperextreme.wallpaper.SpatialWallpaperService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -96,9 +97,6 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
     var showClearConfirm by remember { mutableStateOf(false) }
     // 深度推理进行中：按钮禁用，防连点重复跑（一次 7~10s，重复跑会同时占两份内存）。
     var busy by remember { mutableStateOf(false) }
-    // 功能冲突弹窗（2026-11-04 起三侧统一：视差 / 光栅任一在跑都不许应用）
-    var showConflict by remember { mutableStateOf(false) }
-    var conflictOther by remember { mutableStateOf<RunningWallpaper?>(null) }
 
     // 「缓存推理分辨率」：推理短边档位（768 / 896 / 1024），存在 MaskPrefs 里跨页面保留。
     val prefs = remember { MaskPrefs(ctx) }
@@ -428,10 +426,34 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
     // 新建卡：**单选图 → 直接生成一张新卡**（2026-11-04 用户定，取代原来的三控件）。
     // 选完只写 `source` 原图副本，深度交给用户自己点「生成深度缓存」——
     // 与以前一致（一次推理 7~10s，不能因为点一下新建就烧掉）。
-    // 「调整显示区域」独立页（2026-11-04）：回来重扫一次候选（crop.json 变了）。
+    // 「调整显示区域」独立页：回来重扫一次候选；若保存的是当前正在应用的图，立即热刷新生效。
     val cropLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
-    ) { reload++ }
+    ) { result ->
+        reload++
+        val savedKey = result.data?.getStringExtra(SpatialCropActivity.EXTRA_SAVED_KEY)
+        if (!savedKey.isNullOrEmpty() && savedKey == inUseKey && inUseKey.isNotEmpty()) {
+            if (mountMode == MaskPrefs.SPATIAL_MOUNT_SERVICE && serviceRunning) {
+                if (SpatialServiceTarget.write(ctx, savedKey)) {
+                    Toast.makeText(ctx, "显示区域已更新并生效", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(ctx, "更新空间壁纸配置失败", Toast.LENGTH_SHORT).show()
+                }
+            } else if (mountMode != MaskPrefs.SPATIAL_MOUNT_SERVICE && activeKey == savedKey) {
+                val cropStamp = SpatialCrop.fileOf(ctx, savedKey).lastModified()
+                val cropProp = SpatialCrop.encodeProp(SpatialCrop.read(ctx, savedKey))
+                com.frederic22.hyperextreme.data.SpatialFlag.push(
+                    true,
+                    savedKey,
+                    prefs.spatialScope,
+                    prefs.spatialLockDepth,
+                    cropProp,
+                )
+                prefs.setSpatialAppliedCrop(savedKey, cropStamp)
+                Toast.makeText(ctx, "显示区域已更新并生效", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     val picker = rememberLauncherForActivityResult(
         ImagePick.One(),
@@ -587,17 +609,9 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                     )
                 },
-                // 点图卡 = 将来「调整显示区域」的入口（UI 还没定）。**正在应用的那张不能编辑**：
-                // 改显示区域会直接影响正在渲染的那一份（用户 2026-11-04）。
                 onClick = { item ->
-                    when {
-                        item.id == inUseKey ->
-                            Toast.makeText(ctx, "正在应用的图片无法编辑", Toast.LENGTH_SHORT).show()
-                        else -> {
-                            haptic()
-                            cropLauncher.launch(SpatialCropActivity.intent(ctx, item.id))
-                        }
-                    }
+                    haptic()
+                    cropLauncher.launch(SpatialCropActivity.intent(ctx, item.id))
                 },
                 onDelete = { item ->
                     val c = candidates.firstOrNull { it.key == item.id }
@@ -667,7 +681,7 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                     modifier = Modifier.width(buttonWidth),
                     // 没选中 / 正在推理 / 生效中（会覆盖正在渲染的层图）⇒ 不可点。
                     // **判据与可点性保持原样**，这次只改配色。
-                    enabled = selected != null && !busy && !locked,
+                    enabled = selected != null && !busy && selected.key != inUseKey,
                     // **改用主题色**（2026-11-23 用户定）。原来是 `surfaceContainerHigh` 灰底 +
                     // primary 字，但 0.9.5 适配把页面 `surface` 改成 #F3F3F3 之后，禁用态的
                     // 默认 `disabledSecondaryVariant` ≈ #EDEDED，与页面只差 6 级 ⇒ 按钮完全
@@ -689,16 +703,17 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                     )
                 }
 
-                // 主按钮四态（2026-11-04，逻辑照光栅页）：
-                //   新建卡「新图片」/ 服务模式「恢复默认」·「跳转系统页」/ 当前图「取消应用」/ 其余「应用」。
+                // 主按钮四态（服务模式运行中：当前卡「恢复默认」，切到其他卡「应用」热切换不跳系统页）：
                 val serviceMode = mountMode == MaskPrefs.SPATIAL_MOUNT_SERVICE
                 val isActive = selected != null && selected.key == inUseKey
-                // 「取消 / 恢复」这类次要动作的配色判据：服务模式看"服务真在跑"，
-                // 不能只看指针 —— 用户可能从系统壁纸页把壁纸换回去了。
-                val secondary = if (serviceMode) serviceRunning else isActive
+                val secondary = isActive
                 val label = when {
                     selected == null -> "新图片"
-                    serviceMode -> if (serviceRunning) "恢复默认" else "跳转系统页"
+                    serviceMode -> when {
+                        !serviceRunning -> "跳转系统页"
+                        isActive -> "恢复默认"
+                        else -> "应用"
+                    }
                     isActive -> "取消应用"
                     else -> "应用"
                 }
@@ -721,8 +736,6 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                 )
                 Button(
                     onClick = {
-                        // 振动统一提到最前（2026-11-04 修：原来只有「新图片」分支有 haptic，
-                        // 应用 / 取消应用 / 服务模式那几条点了都没震动）。
                         haptic()
                         val c = selected
                         when {
@@ -733,46 +746,83 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                                     ),
                                 )
                             }
-                            // ── 系统壁纸服务模式：只走系统路径 ──
-                            serviceMode -> if (serviceRunning) {
-                                // `WallpaperManager.clear()` 是同步 binder，丢 IO 线程。
-                                scope.launch {
-                                    withContext(Dispatchers.IO) { SpatialServiceMode.disable(ctx) }
-                                    serviceRunning = SpatialServiceMode.isRunning(ctx)
-                                    serviceTargetKey = ""
-                                    activeKey = ""
-                                    reload++
-                                    Toast.makeText(
-                                        ctx, "已恢复到系统默认壁纸", Toast.LENGTH_LONG,
-                                    ).show()
+                            // ── 系统壁纸服务模式 ──
+                            serviceMode -> when {
+                                serviceRunning && isActive -> {
+                                    // `WallpaperManager.clear()` 是同步 binder，丢 IO 线程。
+                                    scope.launch {
+                                        val ok = withContext(Dispatchers.IO) {
+                                            SpatialServiceMode.disable(ctx, SpatialWallpaperService::class.java)
+                                        }
+                                        serviceRunning = SpatialServiceMode.isRunning(ctx)
+                                        if (ok) {
+                                            serviceTargetKey = ""
+                                            activeKey = ""
+                                            reload++
+                                            Toast.makeText(
+                                                ctx, "已恢复到系统默认壁纸", Toast.LENGTH_LONG,
+                                            ).show()
+                                        } else {
+                                            Toast.makeText(
+                                                ctx, "停用空间壁纸服务失败，请重试", Toast.LENGTH_LONG,
+                                            ).show()
+                                        }
+                                    }
                                 }
-                            } else {
-                                // 功能冲突（三侧统一）：跳系统页会把系统壁纸换掉 ⇒ 先关对方。
-                                val other = WallpaperConflict.running(
-                                    ctx, state, WallpaperChain.SPATIAL,
-                                )
-                                when {
-                                    other != null -> {
-                                        conflictOther = other
-                                        showConflict = true
-                                    }
-                                    !DynamicWallpaperPermission.allowed(ctx) -> {
+                                serviceRunning -> {
+                                    // 服务运行中切到另一张卡：免跳系统页，原子重写 target 热切换。
+                                    if (!c.hasLayers) {
                                         Toast.makeText(
-                                            ctx,
-                                            "请先给予模块“动态壁纸服务”权限",
-                                            Toast.LENGTH_LONG,
+                                            ctx, "请先生成深度缓存", Toast.LENGTH_SHORT,
                                         ).show()
-                                        DynamicWallpaperPermission.openSettings(ctx)
-                                    }
-                                    !c.hasLayers -> Toast.makeText(
-                                        ctx, "请先生成深度缓存", Toast.LENGTH_SHORT,
-                                    ).show()
-                                    else -> {
-                                        SpatialServiceMode.enable(ctx, c.key)
+                                    } else if (SpatialServiceTarget.write(ctx, c.key)) {
                                         serviceTargetKey = c.key
+                                        prefs.setSpatialCandidateOrder(
+                                            listOf(c.key) + prefs.spatialCandidateOrder.filterNot { it == c.key },
+                                        )
                                         Toast.makeText(
-                                            ctx, "请在系统服务页设置生效范围", Toast.LENGTH_LONG,
+                                            ctx, "空间壁纸已切换为当前图片", Toast.LENGTH_SHORT,
                                         ).show()
+                                    } else {
+                                        Toast.makeText(
+                                            ctx, "切换失败，无法写入壁纸配置", Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                                else -> {
+                                    when {
+                                        !DynamicWallpaperPermission.allowed(ctx) -> {
+                                            Toast.makeText(
+                                                ctx,
+                                                "请先给予模块“动态壁纸服务”权限",
+                                                Toast.LENGTH_LONG,
+                                            ).show()
+                                            DynamicWallpaperPermission.openSettings(ctx)
+                                        }
+                                        !c.hasLayers -> Toast.makeText(
+                                            ctx, "请先生成深度缓存", Toast.LENGTH_SHORT,
+                                        ).show()
+                                        else -> scope.launch {
+                                            if (!WallpaperConflict.disableAllOthers(
+                                                    ctx, state, WallpaperChain.SPATIAL,
+                                                )
+                                            ) {
+                                                return@launch
+                                            }
+                                            if (SpatialServiceMode.enable(ctx, c.key)) {
+                                                serviceTargetKey = c.key
+                                                prefs.setSpatialCandidateOrder(
+                                                    listOf(c.key) + prefs.spatialCandidateOrder.filterNot { it == c.key },
+                                                )
+                                                Toast.makeText(
+                                                    ctx, "请在系统服务页设置生效范围", Toast.LENGTH_LONG,
+                                                ).show()
+                                            } else {
+                                                Toast.makeText(
+                                                    ctx, "应用失败，无法写入壁纸配置", Toast.LENGTH_SHORT,
+                                                ).show()
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -780,16 +830,8 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                             isActive -> {
                                 SpatialControl.disable(ctx)
                                 activeKey = ""
-                                // **不 reload**（2026-11-23 用户报）：`应用` 时
-                                // `enableSpatialNow` 已把 key 写进 `spatialCandidateOrder` 第一位
-                                // （「应用即置顶」，但那一刻刻意不重排）；取消后再重扫等于让
-                                // 新 order 立刻生效 ⇒ 卡片从原位跳到第一个。
-                                // 这里只清 `activeKey`：卡片上的「已应用」标记与按钮文案都按
-                                // `inUseKey` 算，会自动刷新；列表保持原位。
-                                // 「下次进页面置顶」仍由进入时的 `LaunchedEffect(reload)` 完成。
                             }
                             else -> {
-                                // 激活保险：未激活时点「应用」只会静默失败。
                                 if (!state.fullyActivated) {
                                     Toast.makeText(
                                         ctx,
@@ -799,13 +841,13 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                                 } else if (!c.hasLayers) {
                                     Toast.makeText(ctx, "请先生成深度缓存", Toast.LENGTH_SHORT).show()
                                 } else {
-                                    val other = WallpaperConflict.running(
-                                        ctx, state, WallpaperChain.SPATIAL,
-                                    )
-                                    if (other != null) {
-                                        conflictOther = other
-                                        showConflict = true
-                                    } else {
+                                    scope.launch {
+                                        if (!WallpaperConflict.disableAllOthers(
+                                                ctx, state, WallpaperChain.SPATIAL,
+                                            )
+                                        ) {
+                                            return@launch
+                                        }
                                         enableSpatial(c.key)
                                     }
                                 }
@@ -964,7 +1006,7 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
             // 停渲染要**立刻**做（不能等淡出播完）：服务模式先恢复到系统默认壁纸，
             // 否则壁纸进程读不到层图会黑屏或崩（2026-10-30 的承诺）。
             if (mountMode == MaskPrefs.SPATIAL_MOUNT_SERVICE && serviceRunning) {
-                SpatialServiceMode.disable(ctx)
+                SpatialServiceMode.disable(ctx, SpatialWallpaperService::class.java)
                 serviceRunning = SpatialServiceMode.isRunning(ctx)
             }
             // LSPosed 模式正在生效：**统一收口**到 SpatialControl.disable（2026-10-31 用户要求）——
@@ -1001,23 +1043,6 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
             if (noMoreWarn) prefs.setSpatialMountWarned(true)
             showMountWarn = false
             commitMountMode(MaskPrefs.SPATIAL_MOUNT_SERVICE)
-        },
-    )
-
-    // 功能冲突弹窗（常驻组合树、用 show 控制 —— 条件包裹会让退出动画播不出来）。
-    // 「关闭」只关视差、**不继续**本次替换；要再点一次「立即替换」才生效。
-    FeatureConflictDialog(
-        show = showConflict,
-        summary = conflictOther?.let { WallpaperConflict.summary(it, WallpaperChain.SPATIAL) } ?: "",
-        onDismissRequest = {
-            showConflict = false
-            conflictOther = null
-        },
-        onConfirmClose = {
-            val other = conflictOther
-            showConflict = false
-            conflictOther = null
-            if (other != null) scope.launch { WallpaperConflict.disable(ctx, state, other) }
         },
     )
 }

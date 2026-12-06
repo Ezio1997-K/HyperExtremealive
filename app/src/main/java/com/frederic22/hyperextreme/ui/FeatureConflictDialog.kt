@@ -36,6 +36,7 @@ internal fun FeatureConflictDialog(
     summary: String,
     onDismissRequest: () -> Unit,
     onConfirmClose: () -> Unit,
+    confirmText: String = "关闭",
 ) {
     AppGlassDialog(
         title = "功能冲突提醒",
@@ -59,7 +60,7 @@ internal fun FeatureConflictDialog(
                 )
                 Spacer(Modifier.width(20.dp))
                 TextButtonLike(
-                    text = "关闭",
+                    text = confirmText,
                     primary = true,
                     onClick = {
                         onConfirmClose()

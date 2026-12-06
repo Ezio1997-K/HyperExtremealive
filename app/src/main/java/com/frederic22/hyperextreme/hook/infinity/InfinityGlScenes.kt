@@ -21,7 +21,7 @@ import kotlin.math.sin
  * 所有 VAO / VBO / Texture / Shader 均由场景实例持有并在 [close] 时于 GL 线程严格回收。
  */
 internal interface InfinityGlScene : AutoCloseable {
-    fun render(motion: InfinityMotion, dark: Boolean)
+    fun render(motion: InfinityMotion, dark: Boolean, starCount: Int = 6000, enhanced: Boolean = true)
 
     companion object {
         fun create(assets: AssetManager, variant: Int, width: Int, height: Int): InfinityGlScene =
@@ -37,6 +37,13 @@ private class GlMesh(val vao: Int, val vbo: Int, val count: Int) {
     fun draw(mode: Int) {
         GLES30.glBindVertexArray(vao)
         GLES30.glDrawArrays(mode, 0, count)
+    }
+
+    fun drawPrefix(mode: Int, drawCount: Int) {
+        val n = drawCount.coerceIn(0, count)
+        if (n <= 0) return
+        GLES30.glBindVertexArray(vao)
+        GLES30.glDrawArrays(mode, 0, n)
     }
 
     fun close() {
@@ -163,7 +170,8 @@ private class InfinityS8Scene(
     private val home: GlMesh
     private val aod: GlMesh
     private val layers: GlMesh
-    private val stars: GlMesh
+    private val starsOriginal: GlMesh
+    private val starsEnhanced: GlMesh
 
     private val projection = FloatArray(16)
     private val model = FloatArray(16)
@@ -174,7 +182,11 @@ private class InfinityS8Scene(
             color = prog(assets, "color_vertex_shader.glsl", "color_fragment_shader.glsl")
             texture = prog(assets, "texture_vertext_shader.glsl", "texture_fragment_shader.glsl")
             effect = prog(assets, "simple_texture_vertex_shader.glsl", "simple_texture_fragment_shader.glsl")
-            particle = prog(assets, "particle_vertex_shader.glsl", "particle_fragment_shader.glsl")
+            // 启用 Kotlin 内联优化版粒子片元着色器（+0 KB assets 改动）：收紧高斯星核 26->44、外晕 0.36->0.14
+            particle = InfinityAssetGl.fromSource(
+                InfinityAssetGl.text(assets, "infinity/shaders/particle_vertex_shader.glsl"),
+                S8_CRISP_PARTICLE_FRAGMENT_SHADER,
+            ).also { programs.add(it) }
 
             background = addMesh(
                 createGlMesh(
@@ -189,9 +201,17 @@ private class InfinityS8Scene(
             layers = addMesh(
                 createGlMesh(geom, 4, effect, arrayOf("a_Position", "a_MaskTextureCoordinates"), intArrayOf(2, 2), true),
             )
-            stars = addMesh(
+            // 双 VBO 预建：支持「星云视觉增强」热切换零重建、零黑屏闪烁
+            starsOriginal = addMesh(
                 createGlMesh(
-                    buildParticles(), 9, particle,
+                    buildParticles(enhanced = false), 9, particle,
+                    arrayOf("a_Position", "a_Color", "a_Size", "a_HideOnHome"),
+                    intArrayOf(3, 4, 1, 1), true,
+                ),
+            )
+            starsEnhanced = addMesh(
+                createGlMesh(
+                    buildParticles(enhanced = true), 9, particle,
                     arrayOf("a_Position", "a_Color", "a_Size", "a_HideOnHome"),
                     intArrayOf(3, 4, 1, 1), true,
                 ),
@@ -212,22 +232,37 @@ private class InfinityS8Scene(
 
     private fun addMesh(m: GlMesh): GlMesh = m.also { meshes.add(it) }
 
-    private fun buildParticles(): FloatArray {
+    private fun buildParticles(enhanced: Boolean): FloatArray {
         val random = Random(0x5838494e46494eL)
-        // 收敛至 6,000 颗星点，消除过密沙尘重叠并按微星 / 中星 / 4% 主亮星三档分层
-        val counts = intArrayOf(1700, 1700, 1300, 1296, 4)
+        // 固定生成 14,004 颗星点（保持微星 78% / 中星 18% / 主亮星 4% 比例并确定性洗牌）：
+        // - enhanced=false：原版 4 主环 + 9 颗散星对照；
+        // - enhanced=true：主环保留 ~10,004 颗，第 5 组全屏深空散星扩充至 4,000 颗覆盖上下四象限。
+        val total = 14004
+        val counts = if (enhanced) {
+            intArrayOf(2800, 2800, 2200, 2204, 4000)
+        } else {
+            intArrayOf(3967, 3967, 3033, 3028, 9)
+        }
         val radius = floatArrayOf(1.3f, 1.3f, 1.2f, 1.4f, 0.8f)
-        val groupGain = floatArrayOf(1.05f, 0.92f, 0.86f, 0.94f, 1.0f)
+        val groupGain = floatArrayOf(1.02f, 0.92f, 0.86f, 0.94f, 0.96f)
         val spread = floatArrayOf(0.22f, 0.42f, 0.44f, 0.62f, 3f)
-        val data = FloatArray(6000 * 9)
+        val stride = 9
+        val data = FloatArray(total * stride)
         var at = 0
         for (group in counts.indices) {
             for (i in 0 until counts[group]) {
                 val angle = i.toDouble() / counts[group] * 7.0
                 val noise = spread[group]
-                data[at++] = (cos(angle) * radius[group]).toFloat() + jitter(random, if (group == 4) noise * 2f else noise)
-                data[at++] = jitter(random, if (group == 4) noise * 2f else noise)
-                data[at++] = (sin(angle) * radius[group]).toFloat() + jitter(random, noise) * if (group == 4) 0.6f else 1f
+                if (enhanced && group == 4) {
+                    // 全屏深空背景星：大跨度覆盖屏幕上下四象限及左右边缘，随旋转自然视差
+                    data[at++] = jitter(random, 4.8f)
+                    data[at++] = jitter(random, 5.4f)
+                    data[at++] = jitter(random, 2.6f)
+                } else {
+                    data[at++] = (cos(angle) * radius[group]).toFloat() + jitter(random, if (group == 4) noise * 2f else noise)
+                    data[at++] = jitter(random, if (group == 4) noise * 2f else noise)
+                    data[at++] = (sin(angle) * radius[group]).toFloat() + jitter(random, noise) * if (group == 4) 0.6f else 1f
+                }
 
                 val tier = random.nextFloat()
                 val tintPick = random.nextFloat()
@@ -238,15 +273,15 @@ private class InfinityS8Scene(
                 val bCol: Float
                 when {
                     tier < 0.78f -> {
-                        // ~78% 远景微星：柔光低亮，铺垫深邃星海
-                        sizeVal = (0.55f + random.nextFloat() * 0.30f) * groupGain[group]
-                        alphaVal = 0.14f + random.nextFloat() * 0.34f
+                        // ~78% 远景微星：收细点径为针点 + 抬升底线 alpha，避免在前半环膨胀成灰白污斑
+                        sizeVal = (0.38f + random.nextFloat() * 0.20f) * groupGain[group]
+                        alphaVal = 0.26f + random.nextFloat() * 0.32f
                         rCol = 0.96f; gCol = 0.98f; bCol = 1.0f
                     }
                     tier < 0.96f -> {
-                        // ~18% 中等恒星：亮核 + 柔晕 + 极淡冷暖色温
-                        sizeVal = (0.95f + random.nextFloat() * 0.50f) * groupGain[group]
-                        alphaVal = 0.44f + random.nextFloat() * 0.34f
+                        // ~18% 中等恒星：清透亮核 + 极淡冷暖色温
+                        sizeVal = (0.84f + random.nextFloat() * 0.44f) * groupGain[group]
+                        alphaVal = 0.62f + random.nextFloat() * 0.32f
                         when {
                             tintPick < 0.35f -> { rCol = 0.90f; gCol = 0.95f; bCol = 1.0f }
                             tintPick < 0.70f -> { rCol = 0.99f; gCol = 0.99f; bCol = 1.0f }
@@ -254,9 +289,9 @@ private class InfinityS8Scene(
                         }
                     }
                     else -> {
-                        // ~4% 主亮星：高星等 + 轻微冷暖色温 + 克制十字星芒
-                        sizeVal = (1.65f + random.nextFloat() * 0.70f) * groupGain[group]
-                        alphaVal = 0.76f + random.nextFloat() * 0.24f
+                        // ~4% 主亮星：高星等通透白核 + 克制十字星芒
+                        sizeVal = (1.56f + random.nextFloat() * 0.64f) * groupGain[group]
+                        alphaVal = 0.88f + random.nextFloat() * 0.12f
                         when {
                             tintPick < 0.40f -> { rCol = 0.84f; gCol = 0.92f; bCol = 1.0f }
                             tintPick < 0.72f -> { rCol = 0.96f; gCol = 0.98f; bCol = 1.0f }
@@ -272,12 +307,25 @@ private class InfinityS8Scene(
                 data[at++] = if (if (group == 4) i % 3 == 0 else (i % 10 == 0 || i % 10 == 3 || i % 10 == 6)) 1f else 3f
             }
         }
+        val shuffleRng = Random(0x53485546464C45L)
+        for (i in total - 1 downTo 1) {
+            val j = shuffleRng.nextInt(i + 1)
+            if (i != j) {
+                val bi = i * stride
+                val bj = j * stride
+                for (k in 0 until stride) {
+                    val tmp = data[bi + k]
+                    data[bi + k] = data[bj + k]
+                    data[bj + k] = tmp
+                }
+            }
+        }
         return data
     }
 
     private fun jitter(r: Random, spread: Float): Float = (r.nextFloat() - 0.5f) * spread
 
-    override fun render(motion: InfinityMotion, dark: Boolean) {
+    override fun render(motion: InfinityMotion, dark: Boolean, starCount: Int, enhanced: Boolean) {
         GLES30.glViewport(0, 0, width, height)
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
         GLES30.glDisable(GLES30.GL_CULL_FACE)
@@ -310,7 +358,7 @@ private class InfinityS8Scene(
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE)
         if (motion.values[InfinityMotion.AOD] > 0f) drawGradient(aod, motion.values[InfinityMotion.AOD])
         drawEffects(motion)
-        drawStars(motion, aspect)
+        // 深色压暗 Pass 前移至 drawStars 之前：仅压暗背景与光带，绝不把高光星点压成中灰
         if (dark) {
             GLES30.glBlendFunc(GLES30.GL_ZERO, GLES30.GL_CONSTANT_COLOR)
             GLES30.glBlendColor(0.75f, 0.75f, 0.75f, 1f)
@@ -320,6 +368,7 @@ private class InfinityS8Scene(
             color.f("u_Opacity", 1f)
             home.draw(GLES30.GL_TRIANGLES)
         }
+        drawStars(motion, aspect, starCount, dark, enhanced)
         finalizeOpaqueAlpha()
     }
 
@@ -339,6 +388,8 @@ private class InfinityS8Scene(
         GLES30.glBindVertexArray(layers.vao)
         for (i in theme.vertices.indices) {
             val show = motion.reveal[i]
+            val overallAlpha = show * (1f - exit)
+            if (overallAlpha <= 0.001f) continue
             val center = (theme.vertices[i][4] + theme.vertices[i][8]) * 0.5f
             val turn = when {
                 theme.index <= 1 -> if (theme.index == 1 && i >= theme.vertices.size / 2) 60f else 40f
@@ -355,7 +406,7 @@ private class InfinityS8Scene(
             Matrix.scaleM(mvp, 0, 1f + exit, 1f + exit, 1f)
             Matrix.translateM(mvp, 0, 0.03f, 0f, 0f)
             effect.matrix("u_Matrix", mvp)
-            effect.f("u_OverallAlpha", show * (1f - exit))
+            effect.f("u_OverallAlpha", overallAlpha)
             effect.f("a_MovePosition", motion.layerShift(i) + exit * exitX(i))
             effect.f("a_MoveYPosition", exit * exitY(i))
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_FAN, i * 6, 6)
@@ -379,25 +430,48 @@ private class InfinityS8Scene(
         else -> 0f
     }
 
-    private fun drawStars(motion: InfinityMotion, aspect: Float) {
+    private fun drawStars(
+        motion: InfinityMotion,
+        aspect: Float,
+        starCount: Int,
+        dark: Boolean,
+        enhanced: Boolean,
+    ) {
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE)
         val stretch = ((aspect / 0.48648f) - 1f) * 0.6f + 1f
         val side = if (theme.index == 3 || theme.index == 5) -1f else 1f
+        val ringOffsetX = if (enhanced) side * 0.62f * stretch else side * 0.87f * stretch
+        val ringOffsetY = if (enhanced) 0.30f else 0.36f
         Matrix.setIdentityM(model, 0)
-        Matrix.translateM(model, 0, side * 0.87f * stretch, 0.36f, -5f)
+        Matrix.translateM(model, 0, ringOffsetX, ringOffsetY, -5f)
         Matrix.scaleM(model, 0, stretch, stretch, 2f)
         Matrix.rotateM(model, 0, 36f, 1f, 0f, 0f)
         Matrix.rotateM(model, 0, 4f, 0f, 0f, 1f)
         Matrix.rotateM(model, 0, motion.rotation(), 0f, 1f, 0f)
         Matrix.multiplyMM(mvp, 0, projection, 0, model, 0)
         InfinityParallax.foreground(mvp, motion)
+
+        val lockW = motion.values[InfinityMotion.LOCK]
+        val aodW = motion.values[InfinityMotion.AOD]
+        val homeW = motion.values[InfinityMotion.HOME]
+        val homeStarGain = if (enhanced) 0.98f else 0.425f
+        val darkStarScale = if (dark) 0.92f else 1f
+        // 锁屏提亮至 1.12 令主星核心达纯白、AOD 保持 1.09 总亮不变、桌面随「星云视觉增强」对比切换
+        val particleAlpha = (lockW * 1.12f + aodW * 1.09f + homeW * homeStarGain) * darkStarScale
+        val plusAlpha = if (enhanced) {
+            max(motion.values[InfinityMotion.PLUS], homeW * 0.85f)
+        } else {
+            motion.values[InfinityMotion.PLUS]
+        }
+
+        val activeStars = if (enhanced) starsEnhanced else starsOriginal
         particle.use()
         particle.matrix("u_Matrix", mvp)
-        particle.f("u_ParticleAlpha", motion.starAlpha() * 0.85f)
-        particle.f("u_PlusAlpha", motion.values[InfinityMotion.PLUS])
+        particle.f("u_ParticleAlpha", particleAlpha)
+        particle.f("u_PlusAlpha", plusAlpha)
         particle.f("u_Time", motion.rotation() * 0.08f)
         particle.f("u_ParticleDistance", width / 1080f)
-        stars.draw(GLES30.GL_POINTS)
+        activeStars.drawPrefix(GLES30.GL_POINTS, starCount.coerceIn(1, activeStars.count))
     }
 
     override fun close() {
@@ -413,6 +487,38 @@ private class InfinityS8Scene(
     }
 
     companion object {
+        /** Kotlin 内联优化版粒子片元着色器（+0 KB assets 增量）：收紧高斯星核与外晕，消除锁屏灰白模糊脏斑。 */
+        private const val S8_CRISP_PARTICLE_FRAGMENT_SHADER = """
+precision mediump float;
+varying vec4 v_Color;
+varying float v_Sparkle;
+
+void main()
+{
+    vec2 p = gl_PointCoord - vec2(0.5);
+    float r2 = dot(p, p);
+    if (r2 > 0.25) discard;
+    float r = sqrt(r2);
+
+    float core = exp(-r2 * 44.0);
+    float halo = 1.0 - smoothstep(0.0, 0.5, r);
+    halo = halo * halo * 0.14;
+
+    float rays = 0.0;
+    if (v_Sparkle > 0.01) {
+        float ax = abs(p.x);
+        float ay = abs(p.y);
+        float hRay = exp(-ay * 38.0) * exp(-ax * 8.0);
+        float vRay = exp(-ax * 38.0) * exp(-ay * 8.0);
+        rays = (hRay + vRay) * 0.34 * v_Sparkle * (1.0 - smoothstep(0.06, 0.5, r));
+    }
+
+    float intensity = clamp(core + halo + rays, 0.0, 1.0);
+    vec3 col = mix(v_Color.rgb, vec3(1.0), core * 0.68);
+    gl_FragColor = vec4(col, v_Color.a * intensity);
+}
+"""
+
         private val BLUE = arrayOf(
             floatArrayOf(0.48f, 0.4f), floatArrayOf(0.08f, 0.76f), floatArrayOf(0.4f, 0.28f),
             floatArrayOf(0.32f, 0.28f), floatArrayOf(0.18f, 0.14f), floatArrayOf(-0.24f, -0.2f),
@@ -621,7 +727,7 @@ private class InfinityExpansionScene(
         return result
     }
 
-    override fun render(motion: InfinityMotion, dark: Boolean) {
+    override fun render(motion: InfinityMotion, dark: Boolean, starCount: Int, enhanced: Boolean) {
         GLES30.glViewport(0, 0, width, height)
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
         GLES30.glDisable(GLES30.GL_CULL_FACE)

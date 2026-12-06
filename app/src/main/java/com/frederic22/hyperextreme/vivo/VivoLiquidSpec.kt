@@ -142,6 +142,9 @@ data class VivoLiquidPreset(
     val liquidAutoMotion: Boolean = false,
     val wallpaperZoom: Boolean = true,
     val aodAnimation: Boolean = true,
+    val applyScope: Int = VivoFlashSpec.APPLY_SCOPE_BOTH,
+    val texStyle: Int = VivoFlashSpec.TEX_STYLE_NONE,
+    val texScope: Int = VivoFlashSpec.TEX_SCOPE_DESKTOP,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
 ) {

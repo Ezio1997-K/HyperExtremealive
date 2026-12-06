@@ -58,43 +58,17 @@ internal object VivoWallpaperApply {
     }
 
     /**
-     * 按侧精确停用 Vivo 壁纸服务（桌面/锁屏独立核对，仅清除归属 [VivoWallpaperService] 的一侧或双侧，
-     * 清除成功并确认已退出后再删目标配置，不误清另一侧的非 Vivo 壁纸）。
+     * 按侧精确停用 Vivo 壁纸服务（复用 [SpatialServiceMode.disable]：桌面/锁屏独立核对，
+     * API 33 绝不盲清锁屏侧，停用复查严格区分 STOPPED / RUNNING / UNKNOWN，
+     * 仅明确确认已停止时才删目标配置）。
      *
-     * @return `true` 表示 Vivo 壁纸服务已彻底停止，`false` 表示仍在运行（保留目标配置）。
+     * @return `true` 表示 Vivo 壁纸服务已确认彻底停止，`false` 表示停用/复查未确认停止（保留目标配置）。
      */
     fun disableSideSpecific(ctx: Context): Boolean {
-        val app = ctx.applicationContext
-        val wm = WallpaperManager.getInstance(app)
-        val pkg = app.packageName
-        val cls = VivoWallpaperService::class.java.name
-        fun isOurs(info: WallpaperInfo?): Boolean {
-            val c = info?.component ?: return false
-            return c.packageName == pkg && c.className == cls
+        val app = ctx.applicationContext ?: ctx
+        return SpatialServiceMode.disable(app, VivoWallpaperService::class.java) {
+            VivoPresetStore.clearServiceTarget(it)
         }
-        runCatching {
-            if (Build.VERSION.SDK_INT >= 34) {
-                val sysOurs = isOurs(wm.getWallpaperInfo(WallpaperManager.FLAG_SYSTEM))
-                val lockOurs = isOurs(wm.getWallpaperInfo(WallpaperManager.FLAG_LOCK))
-                var flags = 0
-                if (sysOurs) flags = flags or WallpaperManager.FLAG_SYSTEM
-                if (lockOurs) flags = flags or WallpaperManager.FLAG_LOCK
-                if (flags != 0) {
-                    wm.clear(flags)
-                }
-            } else {
-                if (isOurs(wm.getWallpaperInfo())) {
-                    wm.clear(WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK)
-                }
-            }
-        }.onFailure {
-            Log.e(TAG, "按侧停用 Vivo 壁纸失败：${it.message}", it)
-        }
-        val stillRunning = SpatialServiceMode.isRunning(app, VivoWallpaperService::class.java)
-        if (!stillRunning) {
-            VivoPresetStore.clearServiceTarget(app)
-        }
-        return !stillRunning
     }
 
     private fun activateService(ctx: Context, app: Context, label: String): Outcome {

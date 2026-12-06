@@ -41,6 +41,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.frederic22.hyperextreme.data.AliveControl
+import com.frederic22.hyperextreme.data.AodGuard
 import com.frederic22.hyperextreme.data.AodState
 import com.frederic22.hyperextreme.data.AliveFlag
 import com.frederic22.hyperextreme.data.AliveItem
@@ -107,8 +108,6 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
     var keepOrderOnReload by rememberSaveable { mutableStateOf(false) }
 
     var showClearAll by remember { mutableStateOf(false) }
-    var showConflict by remember { mutableStateOf(false) }
-    var conflictOther by remember { mutableStateOf<RunningWallpaper?>(null) }
     // AOD 没开时点「应用」弹的提示（2026-11-16，原来是 toast）
     var showAodWarn by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -194,14 +193,6 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
      */
     fun openSheet(item: AliveItem?) {
         if (!state.requireActivated()) return
-        // **正在应用的那张不能编辑**（照光栅 `RasterWallpaperPage` 的语义）：
-        // 要改它得先「取消应用」，否则改到一半渲染器还在读旧图。
-        // 光栅在这里是要 toast 的（「正在应用的组合无法编辑」），别静默 ——
-        // 静默会让人以为卡坏了（2026-11-08 用户反馈漏抄）。
-        if (item != null && item.id == activeId) {
-            Toast.makeText(ctx, "正在应用的壁纸无法编辑", Toast.LENGTH_SHORT).show()
-            return
-        }
         haptic()
         editing = if (item == null) AliveStore.create(ctx) else item
         creating = item == null
@@ -217,6 +208,8 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
         // 而 `clear` 只会把用户壁纸换成系统默认。
         // 依据见 `analyse/HyperExtreme-fork-改动分析.md` §7。
         haptic()
+        // 非兼容模式下自动关闭熄屏特效并同步 SystemUI；开启「兼容动态壁纸」时保留共存并刷新电源键门控属性
+        com.frederic22.hyperextreme.screenoff.ScreenOffPrefs.disableIfEnabledUnlessCompat(ctx)
         prefs.setAliveActiveId(item.id)
         activeId = item.id
         // 应用即置顶，但只写顺序、不动当前列表（与光栅一致）
@@ -252,24 +245,18 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
 
     fun apply(item: AliveItem) {
         if (!state.requireActivated()) return
-        // **AOD 没开就别应用**（2026-11-10 用户要求）：Alive 的两种样式（启航 / 留光）
-        // 都是给息屏显示做的，AOD 关着应用上去等于什么都没发生，白让用户以为坏了。
-        // 判据 = 系统「息屏显示」总开关（`doze_always_on`，见 [AodState]）。
-        // 2026-11-16：从 toast 改成弹窗（带一个「跳转」直达系统「息屏」一级页）。
-        if (!AodState.enabled(ctx)) {
-            showAodWarn = true
-            return
+        scope.launch {
+            val aod = withContext(Dispatchers.IO) { AodGuard.ensureAodEnabled(ctx) }
+            if (!aod.enabled) {
+                showAodWarn = true
+                return@launch
+            }
+            if (aod.autoRestored) {
+                Toast.makeText(ctx, "已自动恢复息屏显示（AOD）", Toast.LENGTH_SHORT).show()
+            }
+            if (!WallpaperConflict.disableAllOthers(ctx, state, WallpaperChain.ALIVE)) return@launch
+            WallpaperProc.applyWhenReady(ctx) { applyNow(item) }
         }
-        val other = WallpaperConflict.running(ctx, state, WallpaperChain.ALIVE)
-        if (other != null) {
-            conflictOther = other
-            showConflict = true
-            return
-        }
-        // **壁纸进程重载中先等它完成再注入**（2026-11-15）：关闭应用会在 400ms 后杀一次
-        // miwallpaper（重建壁纸层、清残留），这期间推属性 = 新层刚 `reparent` 上去就被
-        // 父 leash 一起销毁，而渲染器不会自愈（空间 / 光栅没有 leash 自检）。
-        WallpaperProc.applyWhenReady(ctx) { applyNow(item) }
     }
 
     fun clearActive() {
@@ -568,39 +555,28 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
         show = sheetOpen,
         group = editing,
         isNew = creating,
+        onSaved = { saved ->
+            if (saved.id == activeId && activeId.isNotEmpty()) {
+                val hasDepth = prefs.aliveLockDepth &&
+                    (saved.lockSubject != null || saved.lockMask != null)
+                AliveFlag.push(
+                    active = true,
+                    key = saved.id,
+                    depth = hasDepth,
+                    style = saved.style,
+                    ver = saved.imageVer,
+                    texStyle = saved.texStyle,
+                    texScope = saved.texScope,
+                )
+                Toast.makeText(ctx, "Alive壁纸已更新并生效", Toast.LENGTH_SHORT).show()
+            }
+        },
         onDismiss = {
-            // 空组清理**交给浮页**（`AliveGroupSheet.close()`）—— 页面手里的 `editing`
-            // 是打开时的快照，浮页里导入的图它看不到，按它判空会把刚导入的整组删掉
-            // （2026-11-08 真机 bug：点 ✓ 不保存）。这里只负责重扫。
-            //
-            // ⚠️ **不能在关闭时重排顺序**（2026-11-09 用户报「只要点开编辑浮页，那张卡就跳到
-            //    第一个」）：原来这里写 `setAliveGroupOrder(listOf(id) + …)`，等于每次编辑完
-            //    都把这张卡置顶。光栅的 `onDismiss` 只做「关浮页 + 重扫」，**不重排**
-            //    （置顶只发生在「应用」那一步）。而新建组本来就排在前面：
-            //    `AliveStore.list` 无显式顺序时按 `createdAt` 倒序。
-            // 关闭浮页（2026-11-13）：编辑 ⇒ 保持当前列表顺序；新建 ⇒ 仍用持久化 order（新卡第一）。
-            // ⚠️ 必须在 `creating = false` **之前**读它。
             keepOrderOnReload = !creating
             sheetOpen = false
             editing = null
             creating = false
             reload++
-        },
-    )
-
-    // 功能冲突弹窗（常驻组合树、用 show 控制）。「关闭」只关对方、不继续本次应用。
-    FeatureConflictDialog(
-        show = showConflict,
-        summary = conflictOther?.let { WallpaperConflict.summary(it, WallpaperChain.ALIVE) } ?: "",
-        onDismissRequest = {
-            showConflict = false
-            conflictOther = null
-        },
-        onConfirmClose = {
-            val other = conflictOther
-            showConflict = false
-            conflictOther = null
-            if (other != null) scope.launch { WallpaperConflict.disable(ctx, state, other) }
         },
     )
 
