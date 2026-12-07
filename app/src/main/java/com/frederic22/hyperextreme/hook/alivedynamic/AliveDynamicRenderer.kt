@@ -1022,6 +1022,7 @@ internal object AliveDynamicRenderer {
     }
 
     private fun attachToLeash() {
+        val ctx = appCtx ?: error("Alive app context 不可用")
         val wmgClass = Class.forName("android.view.WindowManagerGlobal", false, javaClass.classLoader)
         val inst = wmgClass.getMethod("getInstance").invoke(null)
         val gw = wmgClass.getMethod(
@@ -1030,48 +1031,120 @@ internal object AliveDynamicRenderer {
             Boolean::class.javaPrimitiveType,
         )
         val txClass = Class.forName("android.view.SurfaceControl\$Transaction", false, javaClass.classLoader)
-        val tx = txClass.getConstructor().newInstance()
         val reparent = txClass.getMethod(
             "reparent", android.view.SurfaceControl::class.java, android.view.SurfaceControl::class.java,
         )
         val show = txClass.getMethod("show", android.view.SurfaceControl::class.java)
+        val apply = txClass.getMethod("apply")
 
-        fun leashOf(locked: Boolean): Any? {
+        fun leashOf(locked: Boolean): android.view.SurfaceControl? {
             val token = runCatching { gw.invoke(inst, 0, locked) }.getOrNull() ?: return null
-            return runCatching { token.javaClass.getMethod("getLeash").invoke(token) }.getOrNull()
+            return runCatching {
+                token.javaClass.getMethod("getLeash").invoke(token) as? android.view.SurfaceControl
+            }.getOrNull()
         }
+
+        fun newTransaction(): Any = txClass.getConstructor().newInstance()
+        fun enqueue(tx: Any, mount: Mount, parent: android.view.SurfaceControl): Throwable? =
+            runCatching {
+                reparent.invoke(tx, mount.sc, parent)
+                show.invoke(tx, mount.sc)
+            }.exceptionOrNull()
+
+        data class Planned(
+            val mount: Mount,
+            val wallpaperParent: android.view.SurfaceControl?,
+            val signature: String,
+            var viaBbq: Boolean,
+        )
 
         val lockLeash = leashOf(true)
         val deskLeash = leashOf(false)
-        sharedLeash = deskLeash == null && lockLeash != null
-
-        val kept = ArrayList<Mount>(mounts.size)
-        for (m in mounts) {
-            if (sharedLeash && !m.locked) continue
-            val leash = (if (m.locked) lockLeash else deskLeash) ?: lockLeash ?: continue
-            runCatching {
-                reparent.invoke(tx, m.sc, leash)
-                show.invoke(tx, m.sc)
-                kept.add(m)
-            }.onFailure {
-                HookRuntime.log("$TAG 挂载失败（locked=${m.locked}）：${it.message}")
-            }
-        }
-        check(kept.isNotEmpty()) { "全部目标挂载失败" }
+        val ownedParents = ArrayList<android.view.SurfaceControl>(4)
+        lockLeash?.let { ownedParents.add(it) }
+        if (deskLeash != null && deskLeash !== lockLeash) ownedParents.add(deskLeash)
+        val bbqByWhich = HashMap<Int, android.view.SurfaceControl>(2)
         try {
-            txClass.getMethod("apply").invoke(tx)
-        } catch (t: Throwable) {
-            throw IllegalStateException("SurfaceControl Transaction.apply 失败：${t.message}", t)
-        }
+            for (which in intArrayOf(MiuiBbqSurfaceBridge.DESKTOP_WHICH, MiuiBbqSurfaceBridge.LOCK_WHICH)) {
+                val parent = runCatching { MiuiBbqSurfaceBridge.getSurfaceControl(ctx, which) }.getOrNull()
+                if (parent != null) {
+                    ownedParents.add(parent)
+                    bbqByWhich[which] = parent
+                }
+            }
 
-        if (kept.size != mounts.size) {
-            val drop = mounts.filter { it !in kept }
-            destroyDroppedMounts(drop)
-            mounts.clear()
-            mounts.addAll(kept)
+            sharedLeash = deskLeash == null && lockLeash != null &&
+                bbqByWhich[MiuiBbqSurfaceBridge.DESKTOP_WHICH] == null
+            val tx = newTransaction()
+            val planned = ArrayList<Planned>(mounts.size)
+            for (m in mounts) {
+                val which = if (m.locked) MiuiBbqSurfaceBridge.LOCK_WHICH else MiuiBbqSurfaceBridge.DESKTOP_WHICH
+                val wallpaperParent = if (m.locked) lockLeash else deskLeash
+                val bbqParent = bbqByWhich[which]
+                if (sharedLeash && !m.locked && bbqParent == null) continue
+                if (wallpaperParent == null && bbqParent == null) continue
+
+                val signature = "$which:bbq=${bbqParent?.toString()?.substringBefore("/@") ?: "-"}" +
+                    ":wallpaper=${wallpaperParent?.toString()?.substringBefore("/@") ?: "-"}"
+                var viaBbq = bbqParent != null
+                var failure = enqueue(tx, m, bbqParent ?: wallpaperParent!!)
+                if (failure != null && bbqParent != null && wallpaperParent != null) {
+                    HookRuntime.log("$TAG BBQ wrapper 挂载失败（which=$which），回退 wallpaper leash：${failure.message}")
+                    viaBbq = false
+                    failure = enqueue(tx, m, wallpaperParent)
+                }
+                if (failure == null) {
+                    planned.add(Planned(m, wallpaperParent, signature, viaBbq))
+                    if (viaBbq) HookRuntime.log("$TAG 使用 MIUI BBQ wallpaper parent（which=$which）")
+                } else {
+                    HookRuntime.log("$TAG 挂载失败（locked=${m.locked}）：${failure.message}")
+                }
+            }
+            check(planned.isNotEmpty()) { "全部目标挂载失败" }
+
+            try {
+                apply.invoke(tx)
+            } catch (applyError: Throwable) {
+                if (planned.none { it.viaBbq && it.wallpaperParent != null }) {
+                    throw IllegalStateException("SurfaceControl Transaction.apply 失败：${applyError.message}", applyError)
+                }
+                HookRuntime.log("$TAG BBQ Transaction.apply 失败，使用 wallpaper leash 重试：${applyError.message}")
+                val fallbackTx = newTransaction()
+                val fallback = ArrayList<Planned>(planned.size)
+                for (plan in planned) {
+                    val parent = plan.wallpaperParent ?: continue
+                    val failure = enqueue(fallbackTx, plan.mount, parent)
+                    if (failure == null) {
+                        fallback.add(plan.copy(viaBbq = false))
+                    } else {
+                        HookRuntime.log("$TAG wallpaper leash 回退挂载失败（locked=${plan.mount.locked}）：${failure.message}")
+                    }
+                }
+                if (fallback.isEmpty()) {
+                    throw IllegalStateException("BBQ 挂载及 wallpaper leash 回退均失败", applyError)
+                }
+                try {
+                    apply.invoke(fallbackTx)
+                } catch (fallbackError: Throwable) {
+                    throw IllegalStateException("wallpaper leash 回退 Transaction.apply 失败：${fallbackError.message}", fallbackError)
+                }
+                planned.clear()
+                planned.addAll(fallback)
+            }
+
+            val kept = planned.map { it.mount }
+            if (kept.size != mounts.size) {
+                val drop = mounts.filter { it !in kept }
+                destroyDroppedMounts(drop)
+                mounts.clear()
+                mounts.addAll(kept)
+            }
+            sharedLeash = mounts.none { !it.locked } && mounts.any { it.locked }
+            attachedLeashSig = planned.joinToString("|") { it.signature }
+            mountAttached = true
+        } finally {
+            ownedParents.forEach { runCatching { it.release() } }
         }
-        attachedLeashSig = (lockLeash ?: deskLeash)?.toString()?.substringBefore("/@")
-        mountAttached = true
     }
 
     private fun removeSurfaceControl(sc: android.view.SurfaceControl) {
@@ -1108,8 +1181,27 @@ internal object AliveDynamicRenderer {
             Int::class.javaPrimitiveType,
             Boolean::class.javaPrimitiveType,
         )
-        val token = gw.invoke(inst, 0, true) ?: gw.invoke(inst, 0, false) ?: return null
-        token.javaClass.getMethod("getLeash").invoke(token)?.toString()?.substringBefore("/@")
+        val ctx = appCtx ?: return null
+        fun leashOf(locked: Boolean): android.view.SurfaceControl? {
+            val token = gw.invoke(inst, 0, locked) ?: return null
+            return token.javaClass.getMethod("getLeash").invoke(token) as? android.view.SurfaceControl
+        }
+        val lockLeash = leashOf(true)
+        val deskLeash = leashOf(false)
+        val signatures = try {
+            mounts.mapNotNull { mount ->
+                val which = if (mount.locked) MiuiBbqSurfaceBridge.LOCK_WHICH else MiuiBbqSurfaceBridge.DESKTOP_WHICH
+                val wallpaperParent = if (mount.locked) lockLeash else deskLeash
+                val bbqSig = MiuiBbqSurfaceBridge.signature(ctx, which)
+                if (wallpaperParent == null && bbqSig == null) return@mapNotNull null
+                val wallpaperSig = wallpaperParent?.toString()?.substringBefore("/@") ?: "-"
+                "$which:bbq=${bbqSig ?: "-"}:wallpaper=$wallpaperSig"
+            }
+        } finally {
+            runCatching { lockLeash?.release() }
+            if (deskLeash != null && deskLeash !== lockLeash) runCatching { deskLeash.release() }
+        }
+        signatures.takeIf { it.isNotEmpty() }?.joinToString("|")
     }.getOrNull()
 
     private fun checkLeashFresh(reason: String) {
