@@ -1132,6 +1132,14 @@ internal object AliveDynamicRenderer {
                 planned.addAll(fallback)
             }
 
+            planned.forEach { plan ->
+                HookRuntime.log(
+                    "$TAG BBQ_DIAG transaction_applied layer=${plan.mount.sc} " +
+                        "which=${if (plan.mount.locked) MiuiBbqSurfaceBridge.LOCK_WHICH else MiuiBbqSurfaceBridge.DESKTOP_WHICH} " +
+                        "viaBbq=${plan.viaBbq} parents=${plan.signature}",
+                )
+            }
+
             val kept = planned.map { it.mount }
             if (kept.size != mounts.size) {
                 val drop = mounts.filter { it !in kept }
