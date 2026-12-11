@@ -54,6 +54,7 @@ internal object AliveDynamicRenderer {
     private const val REMOUNT_DEBOUNCE_MS = 500L
     private const val MOUNT_RETRY_DELAY_MS = 250L
     private const val MAX_MOUNT_RETRIES = 24
+    private val BBQ_RECOVERY_RETRY_DELAYS_MS = longArrayOf(500L, 1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
     private const val MAX_GYRO_UNREG_RETRIES = 5
     private const val GYRO_UNREG_RETRY_MS = 200L
     private const val UNLOCK_LATCH_MS = 800L
@@ -90,6 +91,9 @@ internal object AliveDynamicRenderer {
     private var lastRemountAt = 0L
     private var mountGeneration = 0
     private var mountRetryTask: Runnable? = null
+    private var bbqRecoveryRetryTask: Runnable? = null
+    private var bbqRecoveryRetryAttempt = 0
+    private var bbqParentSeenValid = false
 
     private var display: EGLDisplay? = null
     private var context: EGLContext? = null
@@ -215,6 +219,9 @@ internal object AliveDynamicRenderer {
         continuousMode = continuous
         aodBrightnessConfig = if (aodBrightness > 0.01f) aodBrightness else 0f
         mountAttached = false
+        cancelBbqRecoveryRetry()
+        attachedLeashSig = null
+        bbqParentSeenValid = false
         aodActive = false
         musicYielded = false
         fgPaused = ForegroundGate.zone == ForegroundGate.APP
@@ -984,6 +991,35 @@ internal object AliveDynamicRenderer {
         mountRetryTask = null
     }
 
+    private fun cancelBbqRecoveryRetry(resetAttempts: Boolean = true) {
+        bbqRecoveryRetryTask?.let { handler?.removeCallbacks(it) }
+        bbqRecoveryRetryTask = null
+        if (resetAttempts) bbqRecoveryRetryAttempt = 0
+    }
+
+    private fun scheduleBbqRecoveryRetry(reason: String) {
+        if (runningVariant <= 0 || bbqRecoveryRetryTask != null) return
+        val delay = BBQ_RECOVERY_RETRY_DELAYS_MS.getOrNull(bbqRecoveryRetryAttempt)
+            ?: if (bbqParentSeenValid) 30_000L else null
+        if (delay == null) {
+            if (bbqRecoveryRetryAttempt == BBQ_RECOVERY_RETRY_DELAYS_MS.size) {
+                HookRuntime.log("$TAG BBQ parent 在 ${BBQ_RECOVERY_RETRY_DELAYS_MS.size} 次恢复检查后仍不可用；等待下次壁纸状态变化")
+            }
+            return
+        }
+        val attempt = bbqRecoveryRetryAttempt + 1
+        val task = Runnable {
+            bbqRecoveryRetryTask = null
+            bbqRecoveryRetryAttempt = attempt
+            checkLeashFresh("BBQ 恢复重试 $attempt（$reason）")
+        }
+        bbqRecoveryRetryTask = task
+        handler?.postDelayed(task, delay)
+    }
+
+    private fun hasMissingBbqParent(signature: String?): Boolean =
+        signature?.split('|')?.any { it.contains(":bbq=-") } == true
+
     private fun attachOrScheduleRetry(initial: Boolean, startedAt: Long?) {
         cancelMountRetry()
         val gen = mountGeneration
@@ -1051,6 +1087,16 @@ internal object AliveDynamicRenderer {
                 show.invoke(tx, mount.sc)
             }.exceptionOrNull()
 
+        fun parentSignature(
+            mount: Mount,
+            bbqParent: android.view.SurfaceControl?,
+            wallpaperParent: android.view.SurfaceControl?,
+        ): String {
+            val which = if (mount.locked) MiuiBbqSurfaceBridge.LOCK_WHICH else MiuiBbqSurfaceBridge.DESKTOP_WHICH
+            return "$which:bbq=${bbqParent?.toString()?.substringBefore("/@") ?: "-"}" +
+                ":wallpaper=${wallpaperParent?.toString()?.substringBefore("/@") ?: "-"}"
+        }
+
         data class Planned(
             val mount: Mount,
             val wallpaperParent: android.view.SurfaceControl?,
@@ -1068,6 +1114,7 @@ internal object AliveDynamicRenderer {
             for (which in intArrayOf(MiuiBbqSurfaceBridge.DESKTOP_WHICH, MiuiBbqSurfaceBridge.LOCK_WHICH)) {
                 val parent = runCatching { MiuiBbqSurfaceBridge.getSurfaceControl(ctx, which) }.getOrNull()
                 if (parent != null) {
+                    bbqParentSeenValid = true
                     ownedParents.add(parent)
                     bbqByWhich[which] = parent
                 }
@@ -1084,8 +1131,6 @@ internal object AliveDynamicRenderer {
                 if (sharedLeash && !m.locked && bbqParent == null) continue
                 if (wallpaperParent == null && bbqParent == null) continue
 
-                val signature = "$which:bbq=${bbqParent?.toString()?.substringBefore("/@") ?: "-"}" +
-                    ":wallpaper=${wallpaperParent?.toString()?.substringBefore("/@") ?: "-"}"
                 var viaBbq = bbqParent != null
                 var failure = enqueue(tx, m, bbqParent ?: wallpaperParent!!)
                 if (failure != null && bbqParent != null && wallpaperParent != null) {
@@ -1094,7 +1139,8 @@ internal object AliveDynamicRenderer {
                     failure = enqueue(tx, m, wallpaperParent)
                 }
                 if (failure == null) {
-                    planned.add(Planned(m, wallpaperParent, signature, viaBbq))
+                    val actualBbqParent = bbqParent.takeIf { viaBbq }
+                    planned.add(Planned(m, wallpaperParent, parentSignature(m, actualBbqParent, wallpaperParent), viaBbq))
                     if (viaBbq) HookRuntime.log("$TAG 使用 MIUI BBQ wallpaper parent（which=$which）")
                 } else {
                     HookRuntime.log("$TAG 挂载失败（locked=${m.locked}）：${failure.message}")
@@ -1115,7 +1161,12 @@ internal object AliveDynamicRenderer {
                     val parent = plan.wallpaperParent ?: continue
                     val failure = enqueue(fallbackTx, plan.mount, parent)
                     if (failure == null) {
-                        fallback.add(plan.copy(viaBbq = false))
+                        fallback.add(
+                            plan.copy(
+                                signature = parentSignature(plan.mount, null, parent),
+                                viaBbq = false,
+                            ),
+                        )
                     } else {
                         HookRuntime.log("$TAG wallpaper leash 回退挂载失败（locked=${plan.mount.locked}）：${failure.message}")
                     }
@@ -1150,6 +1201,11 @@ internal object AliveDynamicRenderer {
             sharedLeash = mounts.none { !it.locked } && mounts.any { it.locked }
             attachedLeashSig = planned.joinToString("|") { it.signature }
             mountAttached = true
+            if (hasMissingBbqParent(attachedLeashSig)) {
+                scheduleBbqRecoveryRetry("挂载当前回退到 wallpaper leash")
+            } else {
+                cancelBbqRecoveryRetry()
+            }
         } finally {
             ownedParents.forEach { runCatching { it.release() } }
         }
@@ -1201,6 +1257,7 @@ internal object AliveDynamicRenderer {
                 val which = if (mount.locked) MiuiBbqSurfaceBridge.LOCK_WHICH else MiuiBbqSurfaceBridge.DESKTOP_WHICH
                 val wallpaperParent = if (mount.locked) lockLeash else deskLeash
                 val bbqSig = MiuiBbqSurfaceBridge.signature(ctx, which)
+                if (bbqSig != null) bbqParentSeenValid = true
                 if (wallpaperParent == null && bbqSig == null) return@mapNotNull null
                 val wallpaperSig = wallpaperParent?.toString()?.substringBefore("/@") ?: "-"
                 "$which:bbq=${bbqSig ?: "-"}:wallpaper=$wallpaperSig"
@@ -1214,7 +1271,16 @@ internal object AliveDynamicRenderer {
 
     private fun checkLeashFresh(reason: String) {
         if (runningVariant <= 0) return
-        val sig = probeLeashSig() ?: return
+        val sig = probeLeashSig()
+        if (sig == null) {
+            scheduleBbqRecoveryRetry(reason)
+            return
+        }
+        if (hasMissingBbqParent(sig)) {
+            scheduleBbqRecoveryRetry(reason)
+        } else {
+            cancelBbqRecoveryRetry()
+        }
         val old = attachedLeashSig
         if (old == null) {
             attachedLeashSig = sig
@@ -1290,6 +1356,7 @@ internal object AliveDynamicRenderer {
         choreographer?.removeFrameCallback(frameCallback)
         cancelMusicFade()
         cancelMountRetry()
+        cancelBbqRecoveryRetry()
         unhookForegroundGate()
         syncGyroSensor(false)
         unregisterScreen()
