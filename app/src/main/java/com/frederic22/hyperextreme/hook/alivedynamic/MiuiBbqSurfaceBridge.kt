@@ -71,6 +71,50 @@ internal object MiuiBbqSurfaceBridge {
         }
     }
 
+    /**
+     * 把原壁纸 BBQ 层设为透明 / 恢复。
+     *
+     * 用途：Alive 只是盖在「真壁纸」上的浮层，一旦浮层停画或被绕开（打开 App 过渡、
+     * 最近任务模糊采样），就会露出底层原图 → 割裂。把原壁纸层 alpha 设 0，
+     * 让合成与模糊只看到 Alive。
+     *
+     * 跨进程对该层设置 alpha 可能被 miwallpaper 刷新重置或直接拒绝，全部 try/catch；
+     * 失败仅记日志，调用方按「未隐藏」原样回退，不影响既有链路。
+     */
+    fun setWallpaperAlpha(context: Context, which: Int, alpha: Float): Boolean {
+        if (which != DESKTOP_WHICH && which != LOCK_WHICH) return false
+        return try {
+            val pair = getManager(context) ?: run {
+                report(which, "setWallpaperAlpha: manager null")
+                return false
+            }
+            val (klass, instance) = pair
+            val method = klass.getMethod(
+                "getMiuiWallpaperBbqSurfaceControl",
+                Int::class.javaPrimitiveType,
+            )
+            val sc = method.invoke(instance, which) as? SurfaceControl
+            if (sc == null || !sc.isValid) {
+                report(which, "setWallpaperAlpha: invalid sc=$sc")
+                runCatching { sc?.release() }
+                return false
+            }
+            try {
+                val tx = SurfaceControl.Transaction()
+                tx.setAlpha(sc, alpha)
+                tx.apply()
+            } finally {
+                runCatching { sc.release() }
+            }
+            report(which, "setWallpaperAlpha alpha=$alpha ok")
+            true
+        } catch (t: Throwable) {
+            val cause = t.cause ?: t
+            report(which, "setWallpaperAlpha fail: ${cause.javaClass.name}: ${cause.message}")
+            false
+        }
+    }
+
     private fun getManager(context: Context): Pair<Class<*>, Any>? {
         val cachedClass = managerClass
         val cachedManager = manager

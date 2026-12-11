@@ -394,15 +394,35 @@ internal object AliveDynamicRenderer {
     /** 统一驱动视频硬解器与 3D 立体陀螺仪可见态：灭屏/AOD/MC 让路/前台切入应用/静止到期立即停用释放，唤醒/交互恢复。 */
     private fun syncSceneVisibility(clearGyroIdle: Boolean = false) {
         if (clearGyroIdle) gyroIdleSuppressed = false
-        val fgAppPaused = fgPaused && sceneMode == 2 && !aodActive
+        // 切到前台 App（桌面场景）时：只「冻结」画面（停帧推进 / 停陀螺仪），
+        // 但绝不再 setVisible(false)——否则底层系统原壁纸会露出来：
+        //   ① 打开 App 的过渡过程中看到原图；② 最近任务模糊采样取到原图。
+        val fgAppFrozen = fgPaused && sceneMode == 2 && !aodActive
         val visible = runningVariant > 0 &&
-            !fgAppPaused &&
             screenOn() &&
             !aodActive &&
             sceneMode != 0 &&
             !(musicYielded && sceneMode != 2)
         scene?.setVisible(visible)
-        syncGyroSensor(visible && !gyroIdleSuppressed && scene?.needsGyroscope() == true)
+        syncGyroSensor(visible && !fgAppFrozen && !gyroIdleSuppressed && scene?.needsGyroscope() == true)
+    }
+
+    /**
+     * 隐藏 / 恢复底层系统原壁纸（桌面那一份）。
+     *
+     * 见 [MiuiBbqSurfaceBridge.setWallpaperAlpha]。Alive 挂成壁纸浮层后把原壁纸显隐掉，
+     * 使「最近任务模糊」与「打开 App 过渡」都不再取到原图。失败只记日志、按原样回退。
+     */
+    private fun setOriginalWallpaperHidden(hidden: Boolean) {
+        val ctx = appCtx ?: return
+        val ok = runCatching {
+            MiuiBbqSurfaceBridge.setWallpaperAlpha(
+                ctx,
+                MiuiBbqSurfaceBridge.DESKTOP_WHICH,
+                if (hidden) 0f else 1f,
+            )
+        }.getOrDefault(false)
+        HookRuntime.log("$TAG 原壁纸(桌面)${if (hidden) "隐藏" else "恢复"} ok=$ok")
     }
 
     private fun hookForegroundGate() {
@@ -1201,6 +1221,8 @@ internal object AliveDynamicRenderer {
             sharedLeash = mounts.none { !it.locked } && mounts.any { it.locked }
             attachedLeashSig = planned.joinToString("|") { it.signature }
             mountAttached = true
+            // Alive 已挂到壁纸层 → 隐藏底层原壁纸，避免最近任务模糊 / 打开 App 过渡取到原图
+            setOriginalWallpaperHidden(true)
             if (hasMissingBbqParent(attachedLeashSig)) {
                 scheduleBbqRecoveryRetry("挂载当前回退到 wallpaper leash")
             } else {
@@ -1342,6 +1364,8 @@ internal object AliveDynamicRenderer {
     private fun stopInternal(reason: String) {
         val had = runningVariant > 0
         runningVariant = 0
+        // 恢复底层原壁纸（Alive 关闭 / 切换时）
+        runCatching { setOriginalWallpaperHidden(false) }
         mountAttached = false
         aodActive = false
         musicYielded = false
